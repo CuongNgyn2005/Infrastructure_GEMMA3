@@ -47,8 +47,7 @@ struct fpga_perf_decode_data {
     int64_t residency_misses;
 };
 
-// Return values from fpga_try_matmul[_extended]().  The host no longer returns
-// CONTRACT_CPU_SHADOW; the value stays because ggml-cpu.c still compares with it.
+// Return values from fpga_try_matmul[_extended](). CONTRACT_CPU_SHADOW is no longer returned.
 enum fpga_matmul_route {
     FPGA_MATMUL_NOT_HANDLED          = 0,
     FPGA_MATMUL_FPGA_DST             = 1,

@@ -73,10 +73,7 @@ std::string log_ms(double us) {
 FILE * fpga_log_fp() {
     static FILE * fp = nullptr;
     if (!fp) {
-        // Opening an existing file with fopen("a") includes O_CREAT. Linux
-        // fs.protected_regular can reject that operation in sticky /tmp when
-        // root runs llama-cli against a log owned by the debian user. Open the
-        // existing file without O_CREAT first, then create it only if absent.
+        // Open without O_CREAT first: fs.protected_regular rejects O_CREAT on another user's file in /tmp.
         int fd = open(FPGA_LOG_FILE, O_WRONLY | O_APPEND | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT) {
             fd = open(FPGA_LOG_FILE, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);

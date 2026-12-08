@@ -24,11 +24,8 @@ bool fpga_pack_direct_weight_pair_range(
     bool                       wide_stores,
     size_t *                   written_words);
 
-// Emit the canonical VPU2 pair-major Q8_0 weight layout and the matching
-// row-major P2 scale entries while visiting each source block once.  The
-// activation data points to a contiguous group of block_q8_0 values; its
-// scale field is read as raw FP16 bits.  The caller owns mapping, range
-// admission, synchronization, and worker scheduling.
+// Packs pair-major Q8_0 weights and their row-major P2 scale entries in one pass.
+// activation_data_base is a contiguous block_q8_0 group; its d field is read as raw FP16 bits.
 bool fpga_pack_direct_weight_scale_pair_range(
     volatile uint32_t *       weight_dst_words,
     volatile uint32_t *       scale_dst_words,

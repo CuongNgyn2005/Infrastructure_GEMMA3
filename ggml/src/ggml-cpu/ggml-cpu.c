@@ -46,15 +46,10 @@
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
-/// ==================================================================
+
 #ifdef USE_FPGA
 #include "fpga_host.h"
-//#include "log.h" // Dùng LOG_INF/LOG_WRN
-//#include "fpga_host.h"
-// XÓA DÒNG: #include "log.h" 
-// Thay thế macro log bằng fprintf để tránh lỗi
 #endif
-// ===================================================================
 
 #ifdef GGML_USE_LLAMAFILE
 #include "llamafile/sgemm.h"
@@ -1215,13 +1210,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 #ifdef USE_FPGA
 static int              g_fpga_initialized = 0;
 static pthread_once_t   g_fpga_once        = PTHREAD_ONCE_INIT;
-// A MUL_MAT node is entered by every GGML worker.  The FPGA host is a
-// single-owner operation, so thread 0 publishes one decision before any
-// optional fast path or native conversion can return.  Every worker consumes
-// that same decision before either returning an FPGA-owned destination or
-// entering the native kernel.  Do not let workers infer the C0 limit from
-// mutable host counters independently.
+// Thread 0 runs the FPGA matmul and publishes its route; all workers follow it.
 static _Atomic int      g_fpga_mul_mat_route = FPGA_MATMUL_NOT_HANDLED;
+
 static void do_fpga_init(void) {
     if (fpga_init() == 0) {
         g_fpga_initialized = 1;
@@ -1230,11 +1221,8 @@ static void do_fpga_init(void) {
         fprintf(stderr, "[FPGA] init FAILED; FPGA execution is unavailable and the configured fail-closed policy applies\n");
     }
 }
-#endif
-#ifdef USE_FPGA
-   // Extract layer ID from tensor name
-// Gemma GGUF tensors are named "blk.<n>.*"; retain the aliases used by
-// other GGUF families so the host and caller report one consistent layer.
+
+// Layer index from a tensor name ("blk.<n>.", "layers.<n>.", "model.layers.<n>."); 0 if none.
 static int extract_layer_id_from_name(const char * name) {
     if (!name || name[0] == '\0') {
         return 0;
@@ -1248,81 +1236,59 @@ static int extract_layer_id_from_name(const char * name) {
     return 0;
 }
 
-// Sequence state is owned by the C++ FPGA host; use its C ABI instead of
-// linking this C translation unit to a C++ global variable.
 static int get_current_seq_pos(void) {
     return fpga_get_sequence_position();
-} 
+}
 #endif
 
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
-    // 1. DỜI PHẦN KHAI BÁO BIẾN LÊN TRÊN CÙNG
-    const struct ggml_tensor * src0 = dst->src[0]; // ma tran nguon thu nhat 
-    const struct ggml_tensor * src1 = dst->src[1]; // ma tran nguon thu hai 
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    const int ith = params->ith; // chi so cua thread hien tai 
-    const int nth = params->nth; // tong so thread 
+    const int ith = params->ith;
+    const int nth = params->nth;
 
-    // 2. BÂY GIỜ MỚI GỌI FPGA HOOK
 #ifdef USE_FPGA
     if (ith == 0) {
-        pthread_once(&g_fpga_once, do_fpga_init);  // thread-safe
+        pthread_once(&g_fpga_once, do_fpga_init);
     }
     ggml_barrier(params->threadpool);
     if (g_fpga_initialized) {
-        // The optional Llamafile path below may return before native F32->Q8
-        // conversion.  Select the route first, as the original hook did, but
-        // make thread 0 the only host caller and publish its result before any
-        // worker may take a different path for this MUL_MAT node.
+        // Route before the llamafile path below, which may return early.
         if (ith == 0) {
-            const int layer_id = extract_layer_id_from_name(src0->name);
-            const int fpga_route = fpga_try_matmul_extended(
-                    src0, src1, dst, 0,
-                    layer_id,
-                    get_current_seq_pos(),
-                    0); // is_attention = 0
+            const int layer_id   = extract_layer_id_from_name(src0->name);
+            const int fpga_route = fpga_try_matmul_extended(src0, src1, dst, 0, layer_id, get_current_seq_pos(),
+                                                            /*is_attention=*/0);
             atomic_store_explicit(&g_fpga_mul_mat_route, fpga_route, memory_order_release);
         }
         ggml_barrier(params->threadpool);
 
-        const int fpga_route = atomic_load_explicit(
-                &g_fpga_mul_mat_route, memory_order_acquire);
+        const int fpga_route = atomic_load_explicit(&g_fpga_mul_mat_route, memory_order_acquire);
         if (fpga_route == FPGA_MATMUL_FPGA_DST) {
             return;
         }
-        // FPGA_MATMUL_CONTRACT_CPU_SHADOW deliberately falls through to the
-        // upstream threaded kernel.  The FPGA operation and its contracts
-        // already completed; GGML writes dst so attention/KV sees its native
-        // result.  This is a verification shadow, not a fallback.
     }
 #endif
 
-/// ================ cau hinh du lieu =============================
-// xac dinh kieu du lieu cho phep nhan vector (dot product)
-// lay ham chuyen doi tu float sang kieu du lieu cu the 
-// lay so hang cho moi phep tinh dot product 
-    enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type; 
+    enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type;
     ggml_from_float_t        const from_float           = type_traits_cpu[vec_dot_type].from_float;
     int64_t                  const vec_dot_num_rows     = type_traits_cpu[src0->type].nrows;
 
-    // ============ kiem tra kich thuoc phu hop giua cac ma tran ===========================
     GGML_ASSERT(ne0 == ne01);
     GGML_ASSERT(ne1 == ne11);
     GGML_ASSERT(ne2 == ne12);
     GGML_ASSERT(ne3 == ne13);
 
     // we don't support permuted src0 or src1
-    // kiem tra ma tran khong bi hoan vi 
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
     // dst cannot be transposed or permuted
-    // kiem tra ma tran dich khong bi hoan vi hoac xao tron nguoc lai 
     GGML_ASSERT(nb0 == sizeof(float));
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
@@ -1333,9 +1299,7 @@ void ggml_compute_forward_mul_mat(
 
     // TODO: extract to "extra_op"
 
-    // ========================= TOI UU HOA CHO LLAMAFILE ======================
 #if GGML_USE_LLAMAFILE
-    // tinh toan he so broadcast 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
@@ -1343,8 +1307,6 @@ void ggml_compute_forward_mul_mat(
     const bool src1_cont = ggml_is_contiguous(src1);
 
     if (src1_cont) {
-        // su dung SGEMM (single precision general matri multiplication)
-        // neu ma tran lien tuc trong bo nho 
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -2045,30 +2007,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
-               #ifdef USE_FPGA
-                // Thay 'node' thành 'tensor'
-                struct ggml_tensor * Q = tensor->src[0];
-                int layer_id = extract_layer_id_from_name(Q->name);
-                int seq_pos = get_current_seq_pos();
-                
+#ifdef USE_FPGA
                 if (g_fpga_initialized) {
-                    // Try FPGA attention path
-                    if (fpga_try_matmul_extended(
-                            tensor->src[1],  // K
-                            Q,               // Q
-                            tensor,          // output
-                            params->ith,     // Sửa thành params->ith
-                            layer_id,
-                            seq_pos,
-                            1))              // is_attention = 1
-                    {
-                        return; // FPGA đã xử lý xong, thoát luôn không cần compute_status
+                    struct ggml_tensor * Q = tensor->src[0];
+                    // args: K, Q, dst
+                    if (fpga_try_matmul_extended(tensor->src[1], Q, tensor, params->ith,
+                                                 extract_layer_id_from_name(Q->name), get_current_seq_pos(),
+                                                 /*is_attention=*/1)) {
+                        return;
                     }
                 }
-                #endif
-                
-                // Fall back to CPU Flash Attention
-                ggml_compute_forward_flash_attn_ext(params, tensor); // Sửa node thành tensor
+#endif
+                ggml_compute_forward_flash_attn_ext(params, tensor);
                 return;
             } break;
         case GGML_OP_FLASH_ATTN_BACK:

@@ -61,23 +61,18 @@
 
 extern "C" char ** environ;
 
-// ===== 1. Hằng số và bản đồ thanh ghi =====
+// ===== 1. Constants and register map =====
 
 #define FPGA_HOST_TRACE_VERSION "kr260-gemma3-q8-v97-host-stream"
 
-#define MY_IP_BASE_ADDRESS 0x00000000A0000000LL
-#define REG_BASE_PHYS      0x00000000A0000000LL
-#define LMM_BASE_PHYS      0x00000000A0000000LL
+#define REG_BASE_PHYS 0x00000000A0000000LL
+#define LMM_BASE_PHYS 0x00000000A0000000LL
 
 #define DMA_BASE_PHYS 0x00000000fd500000LL
-// The verified ZDMA UIO resource is exactly one page:
-// [0xFD500000, 0xFD501000).  Mapping a speculative 64 KiB aperture can cross
-// into an unrelated peripheral even when current register offsets are small.
+// The ZDMA UIO resource is exactly one page; a larger map would cross into another peripheral.
 #define DMA_MMAP_SIZE 0x0000000000001000LL
 
-// FPGA staging DDR must be real, installed PS DDR and excluded from Linux
-// during boot.  The KR260 address report reserves the 2 GiB high-DDR
-// window [0x800000000, 0x880000000), exposed by the ddr_high UIO resource.
+// Reserved 2 GiB high-DDR window [0x800000000, 0x880000000), exposed as the ddr_high UIO resource.
 static constexpr uint64_t DDR_BASE_PHYS     = 0x0000000800000000ULL;
 static constexpr size_t   DDR_REGION_SIZE   = 0x0000000080000000ULL;  // 2 GiB
 static constexpr uint64_t DDR_END_EXCLUSIVE = DDR_BASE_PHYS + (uint64_t) DDR_REGION_SIZE;
@@ -85,8 +80,6 @@ static constexpr uint64_t DDR_END_EXCLUSIVE = DDR_BASE_PHYS + (uint64_t) DDR_REG
 #define LOGI(fmt, ...)     fpga_log_line(true, "INFO", false, fmt, ##__VA_ARGS__)
 #define LOGPROOF(fmt, ...) fpga_log_line(true, "INFO", true, fmt, ##__VA_ARGS__)
 #define LOGE(fmt, ...)     fpga_log_line(true, "ERROR", true, fmt, ##__VA_ARGS__)
-
-static constexpr uint64_t VPU_BASE_PHYS          = MY_IP_BASE_ADDRESS;
 
 static constexpr uint32_t REG_CTRL                    = 0x00000000;
 static constexpr uint32_t REG_STATUS                  = 0x00000010;
@@ -100,20 +93,17 @@ static constexpr uint32_t REG_PROGRESS                = 0x00000080;
 static constexpr uint32_t REG_CAPS                    = 0x00000090;
 static constexpr uint32_t REG_STREAM_PROTOCOL_VERSION = 0x000000F4;
 static constexpr uint32_t REG_BITSTREAM_ID            = 0x000000F8;
-// P2 scaling uses a distinct ABI. Do not infer it from the raw
-// VPU1/protocol1 identity: previous raw-compatible images did not guarantee
-// the SPU_PARAM/SPU_OUT packing or stream-finality contract.
-static constexpr uint32_t REG_P2_STREAM_ABI           = 0x000000FC;
+static constexpr uint32_t REG_P2_STREAM_ABI           = 0x000000FC;  // P2 ABI is separate from the VPU1 identity
 static constexpr uint32_t REG_P3_SPLIT_SCALE_ABI      = 0x00000200;
 static constexpr uint32_t REG_P3_STREAM_STATUS        = 0x0000021C;
 static constexpr uint32_t REG_P3_REJECT_COUNT         = 0x00000218;
-static constexpr uint32_t P3_SPLIT_SCALE_ABI_ID = 0x50330001U;
-static constexpr uint32_t P3_BANK_BYTES = 0x00008000U;
-static constexpr uint32_t P3_SCALES_PER_WORD = 8U;
-static constexpr uint32_t P3_STATUS_LOCK_VALID = 1U << 4;
-static constexpr uint32_t P3_STATUS_SPLIT_ENABLE = 1U << 7;
+static constexpr uint32_t  P3_SPLIT_SCALE_ABI_ID   = 0x50330001U;
+static constexpr uint32_t  P3_BANK_BYTES           = 0x00008000U;
+static constexpr uint32_t  P3_SCALES_PER_WORD      = 8U;
+static constexpr uint32_t  P3_STATUS_LOCK_VALID    = 1U << 4;
+static constexpr uint32_t  P3_STATUS_SPLIT_ENABLE  = 1U << 7;
 static constexpr long long P3_LOCK_WAIT_TIMEOUT_US = 10000;
-static constexpr uint32_t REG_BANK                    = 0x00000100;
+static constexpr uint32_t REG_BANK                   = 0x00000100;
 static constexpr uint32_t REG_JOB_ID                  = 0x00000110;
 static constexpr uint32_t REG_BANK_STAT               = 0x00000120;
 static constexpr uint32_t REG_ACTIVE_JOB              = 0x00000130;
@@ -142,11 +132,7 @@ static constexpr uint32_t CTRL_CLEAR_DONE = 0x00000002;
 static constexpr uint32_t STATUS_DONE     = 0x00000001;
 static constexpr uint32_t STATUS_BUSY     = 0x00000002;
 static constexpr uint32_t STATUS_ERROR    = 0x00000004;
-static constexpr uint32_t BANK_STAT_ACTIVE_BANK = 0x00000100;
-static constexpr uint32_t BANK_STAT_DONE_BANK   = 0x00000200;
-static constexpr uint32_t BANK_STAT_BUSY        = 0x00010000;
-static constexpr uint32_t BANK_STAT_DONE        = 0x00020000;
-static constexpr uint32_t BANK_STAT_ERROR       = 0x00040000;
+static constexpr uint32_t BANK_STAT_BUSY  = 0x00010000;
 
 static constexpr uint32_t ACT_BASE               = 0x00010000;
 static constexpr uint32_t ACT_END                = 0x00020000;
@@ -160,9 +146,7 @@ static constexpr uint32_t SPU_PARAM_BASE         = 0x00380000;
 static constexpr uint32_t SPU_PARAM_END          = 0x003C0000;
 static constexpr uint32_t SPU_SCRATCH_BASE       = 0x003C0000;
 static constexpr uint32_t SPU_SCRATCH_END        = 0x00400000;
-// The DMA/packing pipeline uses only the already mapped scratch
-// windows.  Each source slot is disjoint from the other slot and from the
-// fixed PL destination windows.  No model-sized allocation is introduced.
+// Pipeline source slots: disjoint from each other and from the fixed PL destination windows.
 static constexpr uint32_t P2_PIPELINE_WEIGHT_SLOT_BYTES = 512U * 1024U;
 static constexpr uint32_t P2_PIPELINE_SCALE_SLOT_BYTES  = 64U * 1024U;
 static constexpr uint32_t P2_PIPELINE_WEIGHT_SLOT_COUNT = 2U;
@@ -172,13 +156,11 @@ static_assert(WEIGHT_BASE + P2_PIPELINE_WEIGHT_SLOT_BYTES * P2_PIPELINE_WEIGHT_S
 static_assert(SPU_PARAM_BASE + P2_PIPELINE_SCALE_SLOT_BYTES * P2_PIPELINE_SCALE_SLOT_COUNT <= SPU_PARAM_END,
               "P2 pipeline scale slots must stay inside the existing SPU_PARAM staging window");
 static_assert((WEIGHT_BASE % alignof(uint32_t)) == 0U, "WEIGHT_BASE must be 32-bit aligned");
-// All host-visible MY_IP registers and local-memory windows used by this
-// driver lie below SPU_SCRATCH_END. The Vivado segment is 256 MiB, but the
-// UIO mapping only needs the bounded register/local-memory aperture.
 static_assert(SPU_PARAM_BASE + 2U * P3_BANK_BYTES <= SPU_SCRATCH_BASE, "P3 PARAM banks overlap SCRATCH");
 static_assert(SPU_SCRATCH_BASE + 2U * P3_BANK_BYTES <= 0x00400000U, "P3 SCRATCH banks exceed window");
 static_assert(16384U * sizeof(uint16_t) == P3_BANK_BYTES, "P3 PARAM bank capacity");
 static_assert(P3_BANK_BYTES <= P2_PIPELINE_SCALE_SLOT_BYTES, "P3 scale staging capacity");
+// Every MY_IP register and local-memory window used here lies below SPU_SCRATCH_END.
 static constexpr size_t   DDR_REQUIRED_BYTES     = SPU_SCRATCH_END;
 static constexpr uint32_t WEIGHT_CACHE_BASE      = 0x01000000;
 static constexpr uint32_t P2_WEIGHT_RESIDENCY_END = 0x2D000000;
@@ -190,24 +172,19 @@ static_assert(DDR_BASE_PHYS >= 0x0000000800000000ULL && DDR_END_EXCLUSIVE <= 0x0
 static_assert(DDR_REQUIRED_BYTES <= DDR_REGION_SIZE, "FPGA scratch windows exceed the reserved DDR carveout");
 static_assert((uint64_t) WEIGHT_CACHE_BASE < (uint64_t) DDR_REGION_SIZE,
               "weight-cache base lies outside the reserved DDR carveout");
-// P2 residency owns a fixed, non-evicting directory of sealed tiles and never
-// calls msync(). The default remains 32 MiB; 704 MiB is an experimental ceiling.
-// The 2 GiB window froze the KR260 (3b8304d) and is forbidden.
+// Fixed, non-evicting directory of sealed tiles; never msync()s.
+// A 2 GiB window froze the KR260 (3b8304d): keep the 704 MiB ceiling.
 static constexpr long long P2_WEIGHT_RESIDENCY_MAX_MB     = 704;
 static constexpr long long P2_WEIGHT_RESIDENCY_DEFAULT_MB = 32;
 static constexpr long long P2_WEIGHT_RESIDENCY_MIN_MB     = 32;
 static constexpr long long P2_WEIGHT_RESIDENCY_STEP_MB    = 16;
-// Protocol-2/VPU2 stores each beat as an adjacent even/odd row pair.  This
-// version is deliberately part of the sealed-residency identity: a v1 tile
-// is byte-valid but semantically row-major, and must never be reused by VPU2.
-static constexpr uint32_t  P2_WEIGHT_RESIDENCY_LAYOUT_V2  = 2U;
-static constexpr size_t    P2_WEIGHT_RESIDENCY_SLOT_CAPACITY = 4096U;
-// Residency lookups are bounded without walking the slot directory.  Linear
-// probing is deterministic, capped, and never overwrites or evicts a seal.
-static constexpr size_t    P2_WEIGHT_RESIDENCY_INDEX_BUCKETS = 16384U;
-static constexpr size_t    P2_WEIGHT_RESIDENCY_INDEX_MAX_PROBES = 8U;
-static constexpr uint32_t  P2_WEIGHT_RESIDENCY_NO_SLOT       = UINT32_MAX;
-static constexpr uint32_t  P2_WEIGHT_RESIDENCY_INVALID_SLOT  = UINT32_MAX - 1U;
+// Pair-interleaved layout version; part of the seal so a row-major v1 tile is never reused.
+static constexpr uint32_t P2_WEIGHT_RESIDENCY_LAYOUT_V2        = 2U;
+static constexpr size_t   P2_WEIGHT_RESIDENCY_SLOT_CAPACITY    = 4096U;
+static constexpr size_t   P2_WEIGHT_RESIDENCY_INDEX_BUCKETS    = 16384U;  // capped linear probing
+static constexpr size_t   P2_WEIGHT_RESIDENCY_INDEX_MAX_PROBES = 8U;
+static constexpr uint32_t P2_WEIGHT_RESIDENCY_NO_SLOT          = UINT32_MAX;
+static constexpr uint32_t P2_WEIGHT_RESIDENCY_INVALID_SLOT     = UINT32_MAX - 1U;
 static_assert(P2_WEIGHT_RESIDENCY_INDEX_BUCKETS >= 4U * P2_WEIGHT_RESIDENCY_SLOT_CAPACITY,
               "P2 residency index must have at least four buckets per sealed slot");
 static_assert((uint64_t) P2_WEIGHT_RESIDENCY_END - (uint64_t) WEIGHT_CACHE_BASE ==
@@ -236,38 +213,23 @@ static constexpr uint32_t VPU_CAP_P2_TWO_ROW_TRANSPORT          = 0x00000080;
 static constexpr uint32_t SPU_CAP_VPU_RAW_STREAM                = 0x00000100;
 static constexpr uint32_t SPU_CAP_VPU_Q8_SCALE_STREAM           = 0x00000200;
 static constexpr uint32_t SPU_CAP_VPU_Q8_SCALE_PAIR_STREAM      = 0x00000400;
-static constexpr uint32_t SPU_CAP_SILU_MUL                      = 0x00000004;
-static constexpr uint32_t SPU_CAP_RMSNORM                       = 0x00000008;
-static constexpr uint32_t SPU_CAP_ROPE                          = 0x00000010;
-static constexpr uint32_t SPU_CAP_SOFTMAX                       = 0x00000020;
 static constexpr uint32_t FPGA_REQUIRED_STREAM_PROTOCOL_VERSION = 2;
 static constexpr uint32_t FPGA_EXPECTED_BITSTREAM_ID            = 0x56505532U;  // "VPU2"
-// "P2", ABI v3.  In addition to SPU_PARAM/SPU_OUT, it binds pair-interleaved
-// padded WEIGHT beats: index=((row>>1)*group_beats+beat)*2+(row&1).
-// It binds the following layout: SPU_PARAM=0x00380000
-// contains four {weight_scale_fp16,act_scale_fp16} entries per 128-bit word;
-// SPU_OUT=0x00340000 stores {q16.16_accum,row_id} per 128-bit row; and VPU
-// two-row transport requires both VPU and SPU capability advertisements.
+// "P2" ABI v3:
+//   WEIGHT    pair-interleaved beats, index = ((row>>1)*group_beats + beat)*2 + (row&1)
+//   SPU_PARAM four {weight_scale_fp16, act_scale_fp16} entries per 128-bit word
+//   SPU_OUT   one {q16.16 accum, row_id} per 128-bit row
 static constexpr uint32_t FPGA_REQUIRED_P2_STREAM_ABI           = 0x50320003U;
 static constexpr uint32_t SPU_STREAM_STATUS_QUIESCENT           = 0x00000010U;
-static constexpr uint32_t SPU_CTRL_SOFT_RESET                   = 0x00000004U;
 static constexpr uint32_t P2_REQUIRED_SPU_WORD_CAPACITY = (VPU_DEFAULT_ROWS * VPU_PACKED_Q8_MAX_BLOCKS + 3U) / 4U;
-// The deployed PL consumes only the first 4096 128-bit SPU_PARAM words even
-// though the host mapping reserves a larger PARAM window.  Keep the source
-// and fixed PL destination limits separate so a two-slot source cannot admit
-// a tile that would overrun the actual parameter BRAM.
-static constexpr size_t P2_PIPELINE_PL_SCALE_BYTES =
-    (size_t) P2_REQUIRED_SPU_WORD_CAPACITY * 16U;
+// The PL reads only the first 4096 SPU_PARAM words, less than the mapped PARAM window.
+static constexpr size_t P2_PIPELINE_PL_SCALE_BYTES = (size_t) P2_REQUIRED_SPU_WORD_CAPACITY * 16U;
 static_assert(P2_PIPELINE_PL_SCALE_BYTES <= P2_PIPELINE_SCALE_SLOT_BYTES,
               "P2 pipeline scale source slots must hold the deployed PL parameter capacity");
 
 static constexpr long long FPGA_DEFAULT_DMA_TIMEOUT_US          = 5000000LL;
 static constexpr long long FPGA_DEFAULT_IP_TIMEOUT_US           = 5000000LL;
-// The ZDMA hardware accepts much larger descriptors, but the legacy board
-// path has shown a normal-run-only staging corruption on 512 KiB WEIGHT
-// copies.  Keep each submitted descriptor bounded to 64 KiB.  Consecutive
-// chunks retain the same contiguous destination window and do not alter the
-// VPU's tile, Q8 layout, or arithmetic contract.
+// Per-descriptor ZDMA cap; 512 KiB WEIGHT copies corrupted staging on the board.
 static constexpr size_t    FPGA_DEFAULT_ZDMA_MAX_TRANSFER_BYTES = 256U * 1024U;
 static constexpr int       FPGA_DEFAULT_SUMMARY_DETAIL_EVERY    = 16;
 
@@ -342,20 +304,16 @@ static constexpr bool k_fpga_pair_mem_ops = true;   // stp WEIGHT pack, ldp resu
 static constexpr bool k_fpga_pair_mem_ops = false;  // x86 builds exist only for tests
 #endif
 
-// ===== 2. Trạng thái toàn cục =====
+// ===== 2. Global state =====
 
 __extension__ typedef unsigned __int128 fpga_uint128_t;
 __extension__ typedef __int128          fpga_int128_t;
 
-static const int          g_log_flush_every                   = 256;
-// P2 has a separate MY_IP/SPU ABI and its initialization must be observable
-// on the terminal even when the file log is unavailable or buffered.
-static bool               g_p2_init_requested                 = false;
-static bool               g_summary_detail_after_error       = false;
+static const int g_log_flush_every            = 256;
+static bool      g_p2_init_requested          = false;  // init breadcrumbs also go to stderr
+static bool      g_summary_detail_after_error = false;
 
-// Use GGML's canonical block type rather than maintaining a private layout.
-// This makes an upstream Q8_0 ABI change a compile-time failure instead of a
-// silent scale/quant offset mismatch in the FPGA staging path.
+// GGML's block type: an upstream Q8_0 layout change becomes a compile error here.
 using block_q8_0_t = block_q8_0;
 static_assert(QK8_0 == VPU_QK8_0, "FPGA/GGML Q8_0 block length mismatch");
 static_assert(sizeof(block_q8_0_t) == sizeof(ggml_half) + VPU_QK8_0, "FPGA/GGML Q8_0 block size mismatch");
@@ -372,16 +330,11 @@ typedef struct {
     long long host_result_us;
     long long host_accum_us;
     long long weight_cache_misses;
-    // Low-overhead preparation decomposition. These counters distinguish
-    // source lookup/residency, direct WEIGHT packing, scale-table packing,
-    // and ACT packing without emitting one log line per tile.
     long long prep_weight_select_us;
     long long prep_direct_weight_pack_us;
     long long prep_scale_pack_us;
     long long prep_act_pack_us;
-    // Scheduler handoff telemetry. All timestamps use CLOCK_MONOTONIC.
-    // "late" means preparation completed after the running job output was
-    // already ready; "headroom" means it completed before that boundary.
+    // Monotonic. "late": prep finished after the running job's output was ready; "headroom": before.
     long long scheduler_prepare_overlap_us;
     long long scheduler_prepare_late_us;
     long long scheduler_prepare_headroom_us;
@@ -400,9 +353,7 @@ typedef struct {
     long long scratch_desc;
     long long p3_reject_delta;
     long long p3_mode_switches;
-
-    // Bank-aware telemetry. H2IP includes ACT + WEIGHT + SCALE.
-    long long bank_h2ip_us[2];
+    long long bank_h2ip_us[2];  // ACT + WEIGHT + SCALE
     long long bank_compute_us[2];
     long long bank_ip2host_us[2];
     long long bank_host_read_us[2];
@@ -427,9 +378,7 @@ enum fpga_slot_state_t : uint32_t {
     FPGA_SLOT_HOST_CONSUMING = 7,
 };
 
-// This is intentionally a fixed, non-evicting directory. Every slot carries
-// the complete immutable tensor/tile identity and deployed ABI identity needed
-// to prove that a later DMA source is the exact payload that was sealed.
+// One sealed residency slot: full tensor/tile and ABI identity of the payload.
 typedef struct {
     bool                      enabled;
     bool                      building;
@@ -462,10 +411,7 @@ typedef struct {
     size_t                    scale_count;
     uint32_t                  scale_crc32;
     uint32_t                  metadata_seal;
-    // This is published only after the build's DDR readback, CRC, and seal
-    // have all completed.  It makes ordinary reuse validation O(1) without
-    // pretending that an unsealed host vector is immutable.
-    uint64_t                  metadata_validated_epoch;
+    uint64_t                  metadata_validated_epoch;  // set after DDR readback, CRC and seal
 } fpga_p2_resident_tile_t;
 
 typedef struct {
@@ -516,20 +462,17 @@ typedef struct {
     uint32_t                          spu_stream_out_before;
     uint32_t                          spu_stream_drop_before;
     uint32_t                          spu_stream_error_before;
-    // Valid only within the pipelined scheduler's current weight-tile column loop.
-    bool                              weight_bank_reused;
+    bool                              weight_bank_reused;  // valid within one weight-tile column loop
     bool                              weight_prefetched;
     bool                              act_bank_reused;
     bool                              p3_split_scale;
     size_t                            scratch_bytes;
-    const block_q8_0_t *               p3_act_group;
+    const block_q8_0_t *              p3_act_group;
     bool *                            p3_scratch_valid;
 } fpga_tile_job_t;
 
-// A bounded lookahead owns only the next tile's immutable identity and the
-// two existing DDR source slots.  It has no descriptor, bank, or device
-// ownership.  The persistent helpers pack disjoint pair ranges of the whole
-// tile; the main thread packs nothing for it.
+// Next tile's identity and its DDR source slot; no bank or device ownership.
+// Helper threads pack disjoint pair ranges of it.
 typedef struct {
     bool                  valid;
     bool                  worker_submitted;
@@ -593,8 +536,6 @@ static size_t                                 g_ddr_requested_map_size = DDR_REQ
 static std::string                            g_dma_map_source;
 static std::string                            g_vpu_map_source;
 static std::string                            g_ddr_map_source;
-// This is set by the mapper that created g_ddr, not inferred later from a
-// display string. P2 admits only the bounded UIO DDR mapping.
 static fpga_mapping_kind                      g_ddr_mapping_kind = fpga_mapping_kind::UNKNOWN;
 static pthread_mutex_t                        g_mutex            = PTHREAD_MUTEX_INITIALIZER;
 
@@ -603,11 +544,7 @@ static fpga_scratch_t                         g_scratch;
 static long long              g_fpga_start_us = 0;
 static long long              g_fpga_count    = 0;
 static long long              g_fpga_vpu_runs = 0;
-// Count host-hook decisions independently from VPU runs.  A successful text
-// response alone does not prove that every eligible Q8 GEMV used the FPGA:
-// GGML may legally retain attention and the vocabulary projection on CPU.
-// These atomics give an end-of-process, per-run coverage proof without
-// changing routing or numerical results.
+// Hook decisions, reported at exit as FPGA coverage evidence.
 static std::atomic<long long> g_matmul_hook_calls{ 0 };
 static std::atomic<long long> g_q8_candidate_calls{ 0 };
 static std::atomic<long long> g_q8_intentional_cpu_bypass_calls{ 0 };
@@ -629,20 +566,17 @@ static bool     g_spu_q8_scale_stream_supported = false;
 static uint32_t g_p2_stream_abi_signature       = 0;
 static uint32_t g_spu_stream_status             = 0;
 static uint32_t g_spu_word_capacity             = 0;
-// Set only after mappings, identity/capability admission, and host self-tests
-// have all completed.  A second fpga_init() must observe this before changing
-// any route, counters, mapping, MMIO, or DMA state.
-static bool     g_fpga_init_complete             = false;
-static int      g_committed_stream_mode        = -1;
+static bool     g_fpga_init_complete            = false;  // set after mapping, admission and self-tests
+static int      g_committed_stream_mode         = -1;
 static bool     g_pingpong_scheduler_enabled    = false;
 static uint64_t g_p2_act_bank_reused_jobs       = 0;
 static uint64_t g_p2_act_bank_avoided_bytes     = 0;
-static const int g_summary_detail_every          = FPGA_DEFAULT_SUMMARY_DETAIL_EVERY;
-static long long g_summary_detail_decode_tokens  = 0;
-static uint32_t g_next_job_id                    = 1;
+static const int g_summary_detail_every         = FPGA_DEFAULT_SUMMARY_DETAIL_EVERY;
+static long long g_summary_detail_decode_tokens = 0;
+static uint32_t g_next_job_id                   = 1;
 
 static bool              g_cleanup_done                               = false;
-static bool              g_p2_weight_residency_env_requested           = false;
+static bool              g_p2_weight_residency_env_requested          = false;
 static bool              g_p2_weight_residency_requested              = false;
 static bool              g_p2_weight_residency_enabled                = false;
 static long long         g_p2_weight_residency_budget_mb              = 0;
@@ -683,23 +617,23 @@ static long long         g_p2_residency_resident_param_us             = 0;
 static long long         g_p2_residency_direct_weight_pack_us         = 0;
 static uint64_t          g_p2_residency_direct_weight_pack_bytes      = 0;
 static int               g_p2_pack_workers_active                     = 2;
-static long long         g_p2_pack_parallel_jobs                       = 0;
-static uint64_t          g_p2_pack_parallel_bytes                      = 0;
-static long long         g_p2_pack_serial_threshold_skips              = 0;
-static long long         g_p2_pack_main_us                             = 0;
-static long long         g_p2_pack_helper_service_us                   = 0;
-static long long         g_p2_pack_caller_wait_us                      = 0;
-static long long         g_p2_pack_fused_jobs                          = 0;
-static long long         g_p2_pack_fused_us                             = 0;
-static long long         g_p2_pack_fused_scale_entries                  = 0;
-static bool               g_p2_pack_dma_pipeline_enabled                 = false;
-static long long          g_p2_pack_dma_pipeline_eligible_jobs            = 0;
-static long long          g_p2_pack_dma_pipeline_consumed_jobs            = 0;
-static long long          g_p2_pack_dma_pipeline_helper_us                = 0;
-static long long          g_p2_pack_dma_pipeline_helper_wait_us            = 0;
-static long long          g_p2_pack_dma_pipeline_rejected_jobs            = 0;
-static long long          g_p2_pack_dma_pipeline_helper_publication_lead_us = 0;
-static long long          g_p2_pack_dma_pipeline_helper_early_completions  = 0;
+static long long         g_p2_pack_parallel_jobs                      = 0;
+static uint64_t          g_p2_pack_parallel_bytes                     = 0;
+static long long         g_p2_pack_serial_threshold_skips             = 0;
+static long long         g_p2_pack_main_us                            = 0;
+static long long         g_p2_pack_helper_service_us                  = 0;
+static long long         g_p2_pack_caller_wait_us                     = 0;
+static long long         g_p2_pack_fused_jobs                         = 0;
+static long long         g_p2_pack_fused_us                           = 0;
+static long long         g_p2_pack_fused_scale_entries                = 0;
+static bool              g_p2_pack_dma_pipeline_enabled               = false;
+static long long         g_p2_pack_dma_pipeline_eligible_jobs         = 0;
+static long long         g_p2_pack_dma_pipeline_consumed_jobs         = 0;
+static long long         g_p2_pack_dma_pipeline_helper_us             = 0;
+static long long         g_p2_pack_dma_pipeline_helper_wait_us        = 0;
+static long long         g_p2_pack_dma_pipeline_rejected_jobs         = 0;
+static long long         g_p2_pack_dma_pipeline_helper_publication_lead_us = 0;
+static long long         g_p2_pack_dma_pipeline_helper_early_completions   = 0;
 enum fpga_pack_detail_field {
     PACK_TOTAL, PACK_SERIAL, PACK_DISPATCH, PACK_MAIN, PACK_FENCE, PACK_WAIT,
     PACK_HELPER, PACK_SERIAL_JOBS, PACK_PARALLEL_JOBS,
@@ -711,11 +645,8 @@ static std::array<long long, PACK_DETAIL_COUNT> g_pack_detail = {};
 static std::array<long long, PACK_DETAIL_COUNT> g_pack_detail_snapshot = {};
 static std::array<long long, PACK_DETAIL_COUNT> g_pack_detail_decode = {};
 
-// A task has no device ownership: it is a prevalidated, disjoint range of
-// volatile WEIGHT words and, for the direct fused path, the corresponding
-// row-major SCALE entries in the already-admitted DDR mapping.  The caller
-// owns all range checks and does not start DMA until it observes completion
-// for the matching generation.
+// A prevalidated, disjoint WEIGHT (and optional SCALE) range in DDR. The caller starts
+// DMA only after it sees completion for the matching generation.
 typedef struct {
     const struct ggml_tensor * src0;
     const void *               weight_data_base;
@@ -735,7 +666,7 @@ typedef struct {
     size_t                     expected_scale_entries = 0;
     bool                       fused_scale = false;
     bool                       p3_scale = false;
-    volatile uint16_t *         p3_scale_halves = nullptr;
+    volatile uint16_t *        p3_scale_halves = nullptr;
 } fpga_p2_pack_worker_task_t;
 
 typedef struct {
@@ -758,10 +689,7 @@ typedef struct {
 } fpga_p2_pack_worker_state_t;
 static fpga_p2_pack_worker_state_t g_p2_pack_workers[3] = {};
 static long long         g_p2_residency_avoided_cpu_pack_bytes        = 0;
-// Residency still transfers each selected tile from DDR to the IP.  Keep this
-// explicit so a diagnostic log never claims a traffic reduction it cannot
-// prove from the current RTL/descriptor contract.
-static long long         g_p2_residency_avoided_ddr_to_ip_bytes       = 0;
+static long long         g_p2_residency_avoided_ddr_to_ip_bytes       = 0;  // stays 0: hits still DMA to the IP
 static const int         g_runtime_max_rows                           = VPU_SAFE_RUNTIME_ROWS;
 static const int64_t     g_vocab_projection_min_n                     = 65536;
 static const long long   g_dma_timeout_us                             = FPGA_DEFAULT_DMA_TIMEOUT_US;
@@ -789,27 +717,27 @@ typedef struct {
 static uint32_t  g_stream_protocol_version = 0;
 static uint32_t  g_bitstream_id            = 0;
 
-static long long g_p2_weight_prefetch_jobs = 0;
-static long long g_p2_weight_prefetch_consumed = 0;
-static uint64_t  g_p2_weight_prefetch_bytes = 0;
-static long long g_p2_weight_prefetch_dma_us = 0;
+static long long g_p2_weight_prefetch_jobs          = 0;
+static long long g_p2_weight_prefetch_consumed      = 0;
+static uint64_t  g_p2_weight_prefetch_bytes         = 0;
+static long long g_p2_weight_prefetch_dma_us        = 0;
 static long long g_p2_weight_prefetch_skip_geometry = 0;
-static long long g_p2_weight_prefetch_restarts = 0;
-static long long g_p2_weight_prefetch_hook_reads = 0;
-static long long g_p2_weight_prefetch_late_reads = 0;
-static long long g_zdma_lean_setup_desc = 0;
+static long long g_p2_weight_prefetch_restarts      = 0;
+static long long g_p2_weight_prefetch_hook_reads    = 0;
+static long long g_p2_weight_prefetch_late_reads    = 0;
 static long long g_p2_weight_prefetch_partial_reads = 0;
-static bool      g_p2_cycle_phases_enabled = false;
-static long long g_p2_cycle_count = 0;
+static long long g_zdma_lean_setup_desc             = 0;
+static bool      g_p2_cycle_phases_enabled          = false;
+static long long g_p2_cycle_count                   = 0;
 enum { P2CP_PRE, P2CP_DRAIN, P2CP_RELEASE, P2CP_ACT, P2CP_SUBMIT, P2CP_ADMIT, P2CP_PREFETCH, P2CP_TAIL, P2CP_STORE, P2CP_TOTAL, P2CP_COUNT };
-static long long g_p2_cycle_us[P2CP_COUNT] = {};
-static long long g_p2_pack_offload_jobs = 0;
-static long long g_p2_pack_offload_helper_us[3] = {};
-static uint64_t g_p2_pack_offload_helper_bytes[3] = {};
-static long long g_p2_pack_offload_finalize_wait_us = 0;
-static bool g_p3_matmul_active = false;
-static long long g_p3_mode_switches = 0;
-static long long g_p3_graph_mode_switches_start = 0;
+static long long g_p2_cycle_us[P2CP_COUNT]             = {};
+static long long g_p2_pack_offload_jobs                = 0;
+static long long g_p2_pack_offload_helper_us[3]        = {};
+static uint64_t  g_p2_pack_offload_helper_bytes[3]     = {};
+static long long g_p2_pack_offload_finalize_wait_us    = 0;
+static bool      g_p3_matmul_active                    = false;
+static long long g_p3_mode_switches                    = 0;
+static long long g_p3_graph_mode_switches_start        = 0;
 
 static int       g_current_layer_id       = 0;
 static int       g_current_seq_pos        = 0;
@@ -900,10 +828,8 @@ struct fpga_zdma_split_t {
     long long desc = 0, bytes = 0, setup_us = 0, wait_us = 0;
     long long hook_us = 0, hook_calls = 0, done_after_hook = 0, polls = 0;
 };
-// Same successful descriptors and classification as the existing ZDMA summary.
 static std::array<fpga_zdma_split_t, 5> g_zdma_split = {};
-// These counters are exported to llama_perf_sampler_print(). They represent
-// only completed single-token decode evaluations, never prefill batches.
+// Exported to llama_perf_sampler_print(); single-token decode only, never prefill.
 static fpga_perf_decode_data g_fpga_perf_decode = {};
 
 struct fpga_p2_descriptor_words_t {
@@ -919,10 +845,7 @@ struct fpga_p2_descriptor_words_t {
     uint32_t desc_flags;
 };
 
-// P2 packs four {weight_scale_fp16[31:16], activation_scale_fp16[15:0]}
-// entries in each 128-bit SPU_PARAM word.  Keep this arithmetic independent
-// of mappings and job state so both the producer and the pre-mapping self-test
-// share exactly the same checked contract.
+// Four {weight_scale_fp16[31:16], activation_scale_fp16[15:0]} entries per 128-bit SPU_PARAM word.
 typedef struct {
     size_t entries;
     size_t words;
@@ -930,9 +853,6 @@ typedef struct {
     size_t tail_entries;
 } fpga_p2_scale_shape_t;
 
-// P2 requires stream mode 0.  The register write is accepted only while the
-// stream FIFO and command-mode SPU are idle, so verify both before writing and
-// read the mode back before any P2 staging or DMA.
 struct fpga_stream_mode_report_t {
     bool recorded = false;
     uint32_t status = 0;
@@ -944,9 +864,7 @@ typedef struct {
     size_t    bytes;
 } fpga_tensor_access_range_t;
 
-// Owned by one row/block tile's prompt-column loop, never by a ping/pong
-// job slot. Only the direct WEIGHT_BASE payload is retained; ACT/PARAM and
-// all device transfers still belong to each individual job.
+// WEIGHT_BASE payload reused across one tile's prompt columns; ACT/PARAM stay per job.
 struct fpga_prompt_weight_staging_t {
     bool valid = false;
     const ggml_tensor * src0 = nullptr;
@@ -963,64 +881,35 @@ struct fpga_prompt_weight_staging_t {
 };
 
 typedef struct {
-    fpga_tile_job_t *     job;     // A: đã drain + release, chờ đọc; nullptr nếu không có
+    fpga_tile_job_t *     job;              // drained and released, awaiting read; nullptr if none
     std::vector<float> *  accum;
     fpga_stage_totals_t * totals;
     bool                  done;
     bool                  ok;
-    bool                  started = false;  // check passed and chunked reading began
-    int                   next_row = 0;     // next row to read
-    long long             read_us = 0;      // total time spent in the read chunks
+    bool                  started  = false; // check passed and chunked reading began
+    int                   next_row = 0;
+    long long             read_us  = 0;
 } fpga_p2_prefetch_read_ctx_t;
 
 static void fpga_p2_init_breadcrumb(const char * fmt, ...);
-
 static void fpga_log_line(bool enabled, const char * tag, bool force_flush, const char * fmt, ...);
-
-// Scheduler timestamps used by the token-timing tables.
-static long long p2_event_now_us(void);
-
 static fpga_bottleneck_category_t fpga_bottleneck_category(const char * tensor_name);
-
 static void fpga_token_timing_reset(void);
-
-static bool fpga_token_timing_emit(int next_graph_seq,
-                                   int64_t     ubatch_tokens,
-                                   const char * reason,
-                                   long long    end_mono_us,
-                                   bool         force_flush = false);
-
+static bool fpga_token_timing_emit(int next_graph_seq, int64_t ubatch_tokens, const char * reason,
+                                   long long end_mono_us, bool force_flush = false);
 static bool fpga_token_timing_emit_final(long long end_mono_us);
-
 static void fpga_token_timing_begin(int graph_seq, int64_t m);
-
 static void fpga_token_timing_accumulate(const fpga_stage_totals_t & totals, long long matmul_wall_us,
-                                                 const char * tensor_name);
-
+                                         const char * tensor_name);
 static bool fpga_p2_scale_layout_case(int rows, int group_blocks);
-
 static bool fpga_p2_scale_layout_self_test(void);
-
 static bool fpga_i8x16_le_pack_self_test(void);
-
 static bool fpga_weight_layout_host_self_test(void);
-
-// Defined with the staging helpers below.  P2 uses this exact bounded
-// first/last-word readback after CPU writes to an admitted physical DDR aperture.
 static void fpga_ddr_staging_readback_commit(uint32_t off, size_t bytes);
-
 static void zdma_format_error_mask(uint32_t isr, char * out, size_t out_size);
-
 static void zdma_dump(const char * tag);
-
-static bool fpga_dma_copy(uint64_t                     src_phys,
-                          uint64_t                     dst_phys,
-                          size_t                       bytes,
-                          const char *                 tag,
+static bool fpga_dma_copy(uint64_t src_phys, uint64_t dst_phys, size_t bytes, const char * tag,
                           const fpga_dma_poll_hook_t * poll_hook = nullptr);
-
-// Residency records are written only for validation/invalidation events, and
-// are flushed so the evidence survives a later failure or abort.
 static void fpga_p2_residency_log(const char * event, const char * fmt, ...);
 
 static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
@@ -1105,7 +994,7 @@ static fpga_pack_breakdown_log_t fpga_pack_detail_record(
 
 static bool fpga_p2_residency_has_reportable_activity();
 
-// ===== 3. Tiện ích: thời gian, log, fpga_fatal, đọc env =====
+// ===== 3. Utilities: time, logging, fatal errors =====
 
 static long long now_us(void) {
     struct timeval tv;
@@ -1113,9 +1002,7 @@ static long long now_us(void) {
     return (long long) tv.tv_sec * 1000000LL + (long long) tv.tv_usec;
 }
 
-// Wall clock is useful for long-running summaries, but it can step while NTP
-// disciplines the board.  Scheduler and token durations use a monotonic clock
-// so adjacent deltas remain meaningful.
+// Durations use the monotonic clock; wall time can step under NTP.
 static long long monotonic_now_us(void) {
     struct timespec ts = {};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -1154,10 +1041,7 @@ static void fpga_fatal(const char * fmt, ...) {
 
 static inline void mmio_fence(void) {
 #if defined(__aarch64__) || defined(__arm__)
-    // The Zynq UltraScale+ (KR260) host is Arm. A compiler/CPU fence alone does
-    // not guarantee that a posted device write reached ZDMA before the next MMIO poll.
-    // DSB SY orders completion of the descriptor and CTRL2 writes with the
-    // subsequent read of the same peripheral.
+    // DSB SY: posted device writes must complete before the next MMIO poll.
     __asm__ __volatile__("dsb sy" ::: "memory");
 #else
     __sync_synchronize();
@@ -1173,8 +1057,7 @@ static bool range_fits(uint32_t off, size_t bytes, uint32_t begin, uint32_t end)
 }
 
 static const uint32_t * fpga_crc32_table() {
-    // This host serializes matmul/cache work with g_mutex, therefore lazy
-    // initialization is safe and avoids a large static initializer.
+    // Lazy init is safe: callers hold g_mutex.
     static uint32_t table[256];
     static bool     initialized = false;
     if (!initialized) {
@@ -1249,8 +1132,7 @@ static bool checked_size_mul(size_t lhs, size_t rhs, size_t * out) {
     return true;
 }
 
-// Environment variables that are still honoured, by this file or by
-// fpga_log.cpp / tools/main.  Every other FPGA_* name has no effect.
+// Logs every FPGA_* variable that no part of the host reads.
 static void fpga_report_ignored_env() {
     static const char * const kept[] = {
         "FPGA_P2_RESIDENCY_MB", "FPGA_P2_CYCLE_PHASES", "FPGA_VPU_UIO", "FPGA_DDR_UIO",
@@ -1272,11 +1154,8 @@ static void fpga_report_ignored_env() {
     }
 }
 
-// Private implementation body for fpga_host.cpp. This file is deliberately
-// included by the coordinator instead of being compiled as a translation unit.
-
+// Prints only the failure phase.
 static void fpga_p2_init_breadcrumb(const char * fmt, ...) {
-    // Only the failure phase is printed.
     if (!g_p2_init_requested || !fmt || strstr(fmt, "phase=failure") == nullptr) {
         return;
     }
@@ -1303,11 +1182,7 @@ static void fpga_log_line(bool enabled, const char * tag, bool force_flush, cons
     va_end(ap);
 }
 
-static long long p2_event_now_us(void) {
-    return monotonic_now_us();
-}
-
-// ===== 4. Map UIO (ddr_high, VPU, ZDMA) =====
+// ===== 4. UIO mapping (ddr_high, VPU, ZDMA) =====
 
 static const char * fpga_mapping_kind_name(fpga_mapping_kind kind) {
     switch (kind) {
@@ -1345,8 +1220,6 @@ static uint8_t * ddr_ptr(uint32_t off, size_t bytes) {
     return g_ddr + off;
 }
 
-// The direct P2 WEIGHT producer validates its complete range once, then emits
-// only naturally aligned volatile 32-bit stores through this pointer.
 static volatile uint32_t * ddr_checked_u32_ptr(uint32_t off, size_t bytes) {
     if (off == 0U || bytes == 0U || (off & 0x3U) != 0U || (bytes & 0x3U) != 0U || !ddr_range_fits(off, bytes)) {
         fpga_fatal("DDR u32 pointer precondition failed off=0x%08x bytes=%zu mapped_size=0x%zx", off, bytes,
@@ -1435,54 +1308,41 @@ static bool fpga_ddr_iomem_preflight(void) {
     return true;
 }
 
+static bool read_uio_map0_u64(const std::string & uio, const char * field, unsigned long long * value) {
+    std::string text;
+    if (!read_text_file("/sys/class/uio/" + uio + "/maps/map0/" + field, &text)) {
+        return false;
+    }
+    char * end = nullptr;
+    errno      = 0;
+    *value     = strtoull(text.c_str(), &end, 0);
+    return errno == 0 && end != text.c_str();
+}
+
 static bool parse_uio_map_size(const std::string & uio, size_t * map_size) {
-    std::string size_text;
-    if (!read_text_file("/sys/class/uio/" + uio + "/maps/map0/size", &size_text)) {
+    unsigned long long v = 0;
+    if (!read_uio_map0_u64(uio, "size", &v) || v == 0ULL) {
         return false;
     }
-
-    char * end                      = nullptr;
-    errno                           = 0;
-    const unsigned long long parsed = strtoull(size_text.c_str(), &end, 0);
-    if (errno != 0 || end == size_text.c_str() || parsed == 0ULL) {
-        return false;
-    }
-
-    *map_size = (size_t) parsed;
+    *map_size = (size_t) v;
     return true;
 }
 
 static bool parse_uio_map_addr(const std::string & uio, uint64_t * map_addr) {
-    std::string addr_text;
-    if (!read_text_file("/sys/class/uio/" + uio + "/maps/map0/addr", &addr_text)) {
+    unsigned long long v = 0;
+    if (!read_uio_map0_u64(uio, "addr", &v)) {
         return false;
     }
-
-    char * end                      = nullptr;
-    errno                           = 0;
-    const unsigned long long parsed = strtoull(addr_text.c_str(), &end, 0);
-    if (errno != 0 || end == addr_text.c_str()) {
-        return false;
-    }
-
-    *map_addr = (uint64_t) parsed;
+    *map_addr = (uint64_t) v;
     return true;
 }
 
 static bool parse_uio_map_offset(const std::string & uio, uint64_t * map_offset) {
-    std::string offset_text;
-    if (!read_text_file("/sys/class/uio/" + uio + "/maps/map0/offset", &offset_text)) {
+    unsigned long long v = 0;
+    if (!read_uio_map0_u64(uio, "offset", &v)) {
         return false;
     }
-
-    char * end                      = nullptr;
-    errno                           = 0;
-    const unsigned long long parsed = strtoull(offset_text.c_str(), &end, 0);
-    if (errno != 0 || end == offset_text.c_str()) {
-        return false;
-    }
-
-    *map_offset = (uint64_t) parsed;
+    *map_offset = (uint64_t) v;
     return true;
 }
 
@@ -1636,8 +1496,7 @@ static bool map_uio_region(const char *        uio_name,
             return false;
         }
     }
-    // The KR260 reserved DDR is a distinct production resource.  Do not
-    // accept an address-only alias: require the named ddr_high UIO node.
+    // Reserved DDR must be the named ddr_high node, not an address-only alias.
     if (strcmp(uio_name, "ddr_high") == 0 && resolved_name != uio_name) {
         LOGE("UIO %s for %s resolved_name=%s; require exact resource name=%s", dev_path.c_str(), tag,
              resolved_name.c_str(), uio_name);
@@ -1700,22 +1559,18 @@ static bool map_uio_region(const char *        uio_name,
 static bool map_registers_dma_ddr(void) {
     fpga_p2_init_breadcrumb("phase=mapping_zdma begin policy=uio_required");
     if (!map_uio_region("dma-controller", "FPGA_DMA_UIO", DMA_BASE_PHYS, sizeof(dma_ctrl), sizeof(dma_ctrl), "ZDMA",
-                               0, &g_dma_map_base, &g_dma_map_size, nullptr,
-                               &g_dma_map_source, nullptr)) {
+                        0, &g_dma_map_base, &g_dma_map_size, nullptr, &g_dma_map_source, nullptr)) {
         fpga_fatal("Required UIO dma-controller mapping failed; refusing initialization");
     }
     g_dma = (volatile dma_ctrl *) g_dma_map_base;
     fpga_p2_init_breadcrumb("phase=mapping_zdma pass source=%s size=0x%zx", g_dma_map_source.c_str(), g_dma_map_size);
 
-    // A MY_IP UIO resource can advertise the entire Vivado segment.  This
-    // driver uses only the established 4 MiB register/local-memory ABI, so
-    // never turn an advertised UIO size into a larger process mapping.
+    // Map only the 4 MiB register/local-memory window, not the whole advertised segment.
     fpga_p2_init_breadcrumb(
         "phase=mapping_my_ip begin required_phys=0x%llx required_offset=0 required_size=0x%zx policy=uio_required",
         (unsigned long long) REG_BASE_PHYS, (size_t) SPU_SCRATCH_END);
-    if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, SPU_SCRATCH_END, SPU_SCRATCH_END,
-                               "MY_IP/VPU", SPU_SCRATCH_END,
-                               &g_vpu_map_base, &g_vpu_map_size, nullptr, &g_vpu_map_source, nullptr)) {
+    if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, SPU_SCRATCH_END, SPU_SCRATCH_END, "MY_IP/VPU",
+                        SPU_SCRATCH_END, &g_vpu_map_base, &g_vpu_map_size, nullptr, &g_vpu_map_source, nullptr)) {
         fpga_fatal("Required UIO MY_IP mapping failed; refusing initialization");
     }
     g_vpu = (volatile uint8_t *) g_vpu_map_base;
@@ -1730,10 +1585,9 @@ static bool map_registers_dma_ddr(void) {
         return false;
     }
     g_ddr_mapping_kind = fpga_mapping_kind::UNKNOWN;
-    if (!map_uio_region("ddr_high", "FPGA_DDR_UIO", DDR_BASE_PHYS, DDR_REGION_SIZE, DDR_REQUIRED_BYTES,
-                               "ddr_high", g_ddr_requested_map_size,
-                               &g_ddr_map_base, &g_ddr_map_size, &g_ddr_advertised_size, &g_ddr_map_source,
-                               &g_ddr_mapping_kind)) {
+    if (!map_uio_region("ddr_high", "FPGA_DDR_UIO", DDR_BASE_PHYS, DDR_REGION_SIZE, DDR_REQUIRED_BYTES, "ddr_high",
+                        g_ddr_requested_map_size, &g_ddr_map_base, &g_ddr_map_size, &g_ddr_advertised_size,
+                        &g_ddr_map_source, &g_ddr_mapping_kind)) {
         fpga_fatal("Required UIO ddr_high mapping failed; refusing initialization");
     }
     g_ddr = (uint8_t *) g_ddr_map_base;
@@ -1774,7 +1628,6 @@ static bool configure_ddr_mapping_policy(void) {
         }
         g_p2_weight_residency_budget_mb = residency_mb;
         g_ddr_requested_map_size = align_up_size((size_t) required_bytes, (size_t) page_size);
-        return true;
     }
     return true;
 }
@@ -1783,8 +1636,7 @@ static bool p2_physical_ddr_mapping_active(void) {
     return g_p2_init_requested && g_ddr_mapping_kind == fpga_mapping_kind::UIO_PHYSICAL;
 }
 
-// Physical UIO DDR uses bounded readback and DSB ordering before DMA reads,
-// and DSB ordering before the CPU consumes results written by DMA.
+// CPU->device: readback commit before DMA reads. Device->CPU: DSB before CPU reads.
 static bool fpga_p2_ddr_sync(uint32_t off, size_t bytes, bool device_to_cpu, const char * tag) {
     if (!ddr_range_fits(off, bytes)) {
         LOGE("P2 DDR sync range overflow tag=%s off=0x%08x bytes=%zu mapped_size=0x%zx", tag ? tag : "?", off, bytes,
@@ -1828,13 +1680,7 @@ static bool phys_range_fits(uint64_t phys, size_t bytes, uint64_t base, size_t m
     return delta <= (uint64_t) mapped_size && (uint64_t) bytes <= (uint64_t) mapped_size - delta;
 }
 
-static void write_i8x16_to_ddr(uint32_t off, const int8_t * lanes) {
-    ddr_write_i8x16(off, lanes);
-}
-
-// A DSB followed by reads from both ends of the written range drains
-// posted PS stores before ZDMA becomes the reader. This bounded fence remains
-// enabled in normal execution.
+// DSB plus reads of the first and last word drain posted stores before ZDMA reads the range.
 static void fpga_ddr_staging_readback_commit(uint32_t off, size_t bytes) {
     if (bytes == 0U || (off & 0x3U) != 0U || (bytes & 0x3U) != 0U) {
         fpga_fatal("DDR staging commit requires a non-empty 32-bit range off=0x%08x bytes=%zu", off, bytes);
@@ -1861,10 +1707,7 @@ static uint64_t zdma_read_addr(volatile U32 * lo, volatile U32 * hi) {
     return (uint64_t) *lo | ((uint64_t) *hi << 32);
 }
 
-// ZDMA_CH_TOTAL_BYTE is write-one-to-clear.  This is the same read-then-write
-// sequence used by XZDma_TotalByteClear() in AMD's standalone driver.  The
-// counter belongs to the channel, not to a single descriptor, so leaving it
-// uncleared makes a long inference eventually assert BYTE_CNT_OVRFL.
+// W1C channel counter (as XZDma_TotalByteClear); left uncleared it eventually raises BYTE_CNT_OVRFL.
 static uint32_t zdma_total_byte_clear(void) {
     if (!dma_is_mapped()) {
         return 0;
@@ -1896,9 +1739,7 @@ static void zdma_clear_descriptors(void) {
     g_dma->ZDMA_CH_DST_START_MSB  = 0;
 }
 
-// P2 must not take ownership of a channel left live by another owner/process.
-// This is intentionally read-only and must run before fpga_dma_init() writes
-// controller state, descriptors, W1C registers, or CTRL2.
+// Read-only check before fpga_dma_init(): refuse a channel still enabled by another owner.
 static bool p2_zdma_preinit_passive_gate(void) {
     if (!dma_is_mapped()) {
         LOGE("P2 pre-init ZDMA gate has no mapped channel");
@@ -1923,9 +1764,7 @@ static bool fpga_dma_init(void) {
     }
 
     g_dma->ZDMA_ERR_CTRL     = 0x00000001;
-    // ZDMA_CH_ISR is write-one-to-clear.  Clear any sticky result left by a
-    // prior process before the first descriptor is programmed.
-    g_dma->ZDMA_CH_ISR       = ZDMA_ISR_CLEAR_ALL;
+    g_dma->ZDMA_CH_ISR       = ZDMA_ISR_CLEAR_ALL;  // W1C: drop sticky state from a prior process
     g_dma->ZDMA_CH_IMR       = 0x00000FFF;
     g_dma->ZDMA_CH_IEN       = 0x00000000;
     g_dma->ZDMA_CH_IDS       = 0x00000000;
@@ -1946,12 +1785,7 @@ static bool fpga_dma_init(void) {
     return true;
 }
 
-// AMD defines CTRL2.EN as hardware-cleared after a DMA operation finishes.
-// Descriptor registers must remain stable while EN is set.  The legacy host
-// accepted STATUS.state==3 as completion and could therefore rewrite a new
-// descriptor while the channel was still enabled.  That race matches the
-// observed pattern: a long normal sequence corrupts a staged weight tile,
-// while a slower forensic replay of the exact tile is correct.
+// Descriptors must not change while CTRL2.EN is set; hardware clears EN when the transfer ends.
 static bool zdma_wait_channel_disabled(const char * tag, const char * phase) {
     if (!dma_is_mapped()) {
         LOGE("ZDMA completion gate has no mapped channel tag=%s phase=%s", tag ? tag : "?", phase ? phase : "?");
@@ -1977,11 +1811,7 @@ static bool zdma_wait_channel_disabled(const char * tag, const char * phase) {
     return true;
 }
 
-// DMA_DONE is sticky and W1C.  A DSB orders the clear write but does not by
-// itself prove that a subsequent CPU load sees the cleared event.  Without
-// this acknowledgement, the post-START completion loop can accept a previous
-// transfer's DONE bit while CTRL2.EN is still sampled as idle, then let the
-// host reuse ACT/WEIGHT staging before the new transfer has started.
+// Clear sticky DMA_DONE and read it back as clear, so the next wait cannot see a stale DONE.
 static bool zdma_clear_isr_for_new_transfer(const char * tag) {
     if (!dma_is_mapped()) {
         LOGE("ZDMA ISR-clear gate has no mapped channel tag=%s", tag ? tag : "?");
@@ -2017,11 +1847,7 @@ static bool zdma_clear_isr_for_new_transfer(const char * tag) {
     }
 }
 
-// CTRL2.EN is a channel-state bit, not an event for the descriptor we just
-// programmed.  Polling only for EN==0 immediately after writing START can
-// observe the old disabled state before the posted start write is accepted.
-// The caller has positively cleared the old W1C event, so DMA_DONE here is a
-// completion generated by the descriptor just launched.
+// Completion is DMA_DONE && !EN; EN alone can still show the pre-START idle state.
 static bool zdma_wait_transfer_complete(const char *                  tag,
                                         zdma_completion_info_t *       info,
                                         const fpga_dma_poll_hook_t *   poll_hook = nullptr,
@@ -2037,9 +1863,9 @@ static bool zdma_wait_transfer_complete(const char *                  tag,
         return false;
     }
 
-    const long long t0          = launch_us > 0 ? launch_us : now_us();
-    long long       polls       = 0;
-    bool            saw_enabled = false;
+    const long long t0                 = launch_us > 0 ? launch_us : now_us();
+    long long       polls              = 0;
+    bool            saw_enabled        = false;
     bool            previous_poll_hook = false;
     while (true) {
         const uint32_t ctrl2    = g_dma->ZDMA_CH_CTRL2;
@@ -2070,7 +1896,6 @@ static bool zdma_wait_transfer_complete(const char *                  tag,
             return false;
         }
         if (dma_done && !enabled) {
-            // Observation at the next poll, not an exact hardware completion timestamp.
             if (previous_poll_hook && done_after_hook) ++*done_after_hook;
             mmio_fence();
             return true;
@@ -2084,9 +1909,7 @@ static bool zdma_wait_transfer_complete(const char *                  tag,
             zdma_dump(tag);
             return false;
         }
-        // The hook is deliberately after error, DONE/disabled, and the
-        // launch-anchored timeout checks.  It may only touch a disjoint host
-        // DDR source slot; it cannot alter descriptors or device state.
+        // The hook runs host-side work on a disjoint DDR slot; it never touches device state.
         previous_poll_hook = false;
         bool hook_ok = true;
         if (poll_hook && poll_hook->fn) {
@@ -2097,14 +1920,8 @@ static bool zdma_wait_transfer_complete(const char *                  tag,
             previous_poll_hook = true;
         }
         if (!hook_ok) {
-            // A failed host hook must not return while the channel still owns
-            // its descriptor.  Drain EN before the caller can reuse either
-            // staging slot or report the transfer failure.
+            // Drain EN before returning; there is no safe abort while the channel owns the slot.
             if (!zdma_wait_channel_disabled(tag, "poll_hook_failure")) {
-                // No caller may reuse either source slot, descriptor, or
-                // mapping while EN remains asserted.  There is no safe
-                // software abort/reset sequence in this ABI, so fail closed
-                // instead of returning into a possible CPU fallback.
                 fpga_fatal("ZDMA EN remained set after DMA poll hook failure; refusing slot reuse");
             }
             LOGE("ZDMA poll hook failed tag=%s elapsed_us=%lld", tag ? tag : "?", now_us() - t0);
@@ -2133,9 +1950,6 @@ static bool fpga_dma_copy_one(uint64_t                         src_phys,
         return false;
     }
 
-    // Never rewrite descriptors until the preceding transfer's hardware EN
-    // bit is clear.  STATUS is retained for diagnostics only; it is not a
-    // sufficient ownership/completion gate.
     if (!zdma_wait_channel_disabled(tag, "before_descriptor")) {
         return false;
     }
@@ -2153,17 +1967,11 @@ static bool fpga_dma_copy_one(uint64_t                         src_phys,
     }
     zdma_set_addr(&g_dma->ZDMA_CH_SRC_DSCR_WORD0, &g_dma->ZDMA_CH_SRC_DSCR_WORD1, src_phys);
     g_dma->ZDMA_CH_SRC_DSCR_WORD2 = (U32) bytes;
-    // DMA_DONE is a channel-completion event.  Do not request per-descriptor
-    // interrupts: this user-space driver polls the sticky ISR and must not
-    // introduce a new UIO interrupt-delivery dependency.
-    g_dma->ZDMA_CH_SRC_DSCR_WORD3 = 0U;
+    g_dma->ZDMA_CH_SRC_DSCR_WORD3 = 0U;  // no interrupt: the ISR is polled
     zdma_set_addr(&g_dma->ZDMA_CH_DST_DSCR_WORD0, &g_dma->ZDMA_CH_DST_DSCR_WORD1, dst_phys);
     g_dma->ZDMA_CH_DST_DSCR_WORD2 = (U32) bytes;
     g_dma->ZDMA_CH_DST_DSCR_WORD3 = 0U;
     mmio_fence();
-
-    // Lean setup: no diagnostic MMIO reads between the descriptor writes and
-    // START.  The fence above orders the Device writes ahead of START.
     ++g_zdma_lean_setup_desc;
 
     const long long t0 = now_us();
@@ -2192,7 +2000,7 @@ static bool fpga_dma_copy_one(uint64_t                         src_phys,
     }
 
     const long long t1          = now_us();
-    uint32_t       dst_ddr_off = 0;
+    uint32_t        dst_ddr_off = 0;
     if (phys_to_ddr_offset(dst_phys, bytes, &dst_ddr_off)) {
         if (!fpga_p2_ddr_sync(dst_ddr_off, bytes, true, tag)) {
             return false;
@@ -2250,11 +2058,7 @@ static bool fpga_dma_read_from_ip(uint32_t offset, size_t bytes, const char * ta
     return fpga_dma_copy(LMM_BASE_PHYS + (uint64_t) offset, DDR_BASE_PHYS + (uint64_t) offset, bytes, tag);
 }
 
-// Submit a long linear copy as ordered, non-overlapping descriptors.  The
-// legacy bitstream cannot observe a VPU start until the caller has returned,
-// so splitting a copy here does not expose a partially loaded ACT/WEIGHT
-// window to the VPU.  It does, however, keep the ZDMA/IP interconnect away
-// from the 512 KiB descriptor pattern implicated by the contract log.
+// Copies larger than g_zdma_max_transfer_bytes go out as ordered chunks.
 static bool fpga_dma_copy(uint64_t                     src_phys,
                           uint64_t                     dst_phys,
                           size_t                       bytes,
@@ -2280,17 +2084,13 @@ static bool fpga_dma_copy(uint64_t                     src_phys,
         return fpga_dma_copy_one(src_phys, dst_phys, bytes, tag ? tag : "?", poll_hook);
     }
 
-    const size_t chunk_bytes = std::min(bytes, g_zdma_max_transfer_bytes);
-    const size_t chunk_count = bytes / chunk_bytes + (bytes % chunk_bytes != 0U ? 1U : 0U);
+    const size_t chunk_bytes = g_zdma_max_transfer_bytes;
+    const size_t chunk_count = (bytes + chunk_bytes - 1U) / chunk_bytes;
     for (size_t chunk = 0U; chunk < chunk_count; ++chunk) {
         const size_t offset     = chunk * chunk_bytes;
         const size_t this_bytes = std::min(chunk_bytes, bytes - offset);
         char         chunk_tag[48];
-        if (chunk_count == 1U) {
-            snprintf(chunk_tag, sizeof(chunk_tag), "%s", tag ? tag : "?");
-        } else {
-            snprintf(chunk_tag, sizeof(chunk_tag), "%s[%zu/%zu]", tag ? tag : "?", chunk + 1U, chunk_count);
-        }
+        snprintf(chunk_tag, sizeof(chunk_tag), "%s[%zu/%zu]", tag ? tag : "?", chunk + 1U, chunk_count);
         if (!fpga_dma_copy_one(src_phys + (uint64_t) offset, dst_phys + (uint64_t) offset, this_bytes, chunk_tag,
                                poll_hook)) {
             return false;
@@ -2368,7 +2168,7 @@ static void zdma_dump(const char * tag) {
         g_dma ? g_dma->ZDMA_CH_DST_DSCR_WORD2 : 0xFFFFFFFFU, g_dma ? g_dma->ZDMA_CH_DST_DSCR_WORD3 : 0xFFFFFFFFU);
 }
 
-// ===== 6. VPU/SPU: mode stream, descriptor, bank =====
+// ===== 6. VPU/SPU: stream mode, descriptors, banks =====
 
 static inline uint32_t vpu_rd32(uint32_t off) {
     return *(volatile uint32_t *) (g_vpu + off);
@@ -2427,8 +2227,7 @@ static void fpga_p2_post_spu_descriptor_write_word(uint32_t off, uint32_t value)
     mmio_fence();
 }
 
-// Keep the descriptor register order unchanged.  The final FREE/FREE commit
-// that precedes a pending host read fences each word and reads it back.
+// The final FREE/FREE commit before a pending host read fences each word and reads it back.
 static bool fpga_write_post_spu_descriptor(const fpga_tile_job_t & job,
                                            fpga_slot_state_t       input_state,
                                            fpga_slot_state_t       output_state,
@@ -2436,13 +2235,9 @@ static bool fpga_write_post_spu_descriptor(const fpga_tile_job_t & job,
                                            const char *            phase,
                                            bool                    final_free_free,
                                            bool                    force_readback = false) {
-    // Preserve vpu_write_tile_descriptor()'s capability gate exactly: an
-    // unsupported descriptor block must not receive diagnostic MMIO writes.
     if (!g_vpu_descriptor_supported) {
         return true;
     }
-    // Keep the established quiet fast path except for the final FREE/FREE
-    // readback requested by the caller.
     if (!(final_free_free && force_readback)) {
         vpu_write_tile_descriptor(job, input_state, output_state, flags);
         return true;
@@ -2458,8 +2253,6 @@ static bool fpga_write_post_spu_descriptor(const fpga_tile_job_t & job,
     fpga_p2_post_spu_descriptor_write_word(REG_TOKEN_ID, (uint32_t) g_current_seq_pos);
     fpga_p2_post_spu_descriptor_write_word(REG_DESC_FLAGS, flags);
 
-    // The final FREE/FREE readback is a fail-closed gate.  A stale
-    // descriptor or bank must not be reported as a completed P2 tile.
     mmio_fence();
     const fpga_p2_descriptor_words_t actual = {
         vpu_rd32(REG_BANK),      vpu_rd32(REG_BANK_STAT),  vpu_rd32(REG_JOB_ID),   vpu_rd32(REG_SLOT_STATE),
@@ -2509,8 +2302,6 @@ static bool fpga_commit_p2_dma_filling_descriptor(const fpga_tile_job_t & job) {
         0x00000101U,
     };
 
-    // Commit all posted MY_IP descriptor/bank writes before reading back the
-    // exact final DMA_FILLING state that owns the upcoming ACT transfer.
     mmio_fence();
     const fpga_p2_descriptor_words_t actual = {
         vpu_rd32(REG_BANK),      vpu_rd32(REG_BANK_STAT),  vpu_rd32(REG_JOB_ID),   vpu_rd32(REG_SLOT_STATE),
@@ -2600,10 +2391,8 @@ static bool wait_vpu_done(uint32_t * final_status) {
     }
 }
 
-// The VPU DONE bit means its final raw token was accepted by the SPU FIFO; it
-// does not mean that the SPU has completed its scale lookup, Q16 accumulation,
-// or SPU_OUT write.  P2 must prove this ownership boundary before reusing the
-// shared SPU_PARAM/SPU_OUT windows.
+// VPU DONE only means the SPU FIFO took the last token; wait for SPU quiescence
+// before reusing SPU_PARAM/SPU_OUT.
 static bool wait_spu_stream_quiescent(const char * context, bool require_zero_counters) {
     const long long t0    = now_us();
     long long       polls = 0;
@@ -2677,10 +2466,7 @@ static bool wait_spu_stream_outputs(const fpga_tile_job_t & job) {
                     last_job, last_bank);
                 return false;
             }
-            if (!wait_spu_stream_quiescent("stream completion", false)) {
-                return false;
-            }
-            return true;
+            return wait_spu_stream_quiescent("stream completion", false);
         }
         if (now - t0 > g_ip_timeout_us) {
             LOGE(
@@ -2697,23 +2483,22 @@ static bool wait_spu_stream_outputs(const fpga_tile_job_t & job) {
     }
 }
 
-static bool fpga_enforce_p2_stream_mode(const char * context,
-                                      fpga_stream_mode_report_t * deferred = nullptr,
-                                      uint32_t want_mode = 0U) {
+// Stream mode (0 = P2, 1 = P3) may change only while the SPU and stream FIFO are idle;
+// the mode is read back before any data-plane write.
+static bool fpga_enforce_p2_stream_mode(const char *                context,
+                                        fpga_stream_mode_report_t * deferred  = nullptr,
+                                        uint32_t                    want_mode = 0U) {
     if (deferred) *deferred = {};
     if (want_mode > 1U) return false;
     if (g_committed_stream_mode == (int) want_mode) {
         return true;
     }
 
-    // The cached value is invalid while a real transition is being checked.
-    // Any failed MMIO readback therefore leaves the next caller forced through
-    // the full quiescence, write, and verification sequence.
-    g_committed_stream_mode = -1;
+    g_committed_stream_mode = -1;  // stays invalid if any check below fails
     const uint32_t stream_status = vpu_rd32(REG_SPU_STREAM_STATUS);
-    const uint32_t spu_status = vpu_rd32(REG_SPU_CTRL);
-    const bool quiescent = (stream_status & SPU_STREAM_STATUS_QUIESCENT) != 0U;
-    const bool spu_busy = (spu_status & 1U) != 0U;
+    const uint32_t spu_status    = vpu_rd32(REG_SPU_CTRL);
+    const bool     quiescent     = (stream_status & SPU_STREAM_STATUS_QUIESCENT) != 0U;
+    const bool     spu_busy      = (spu_status & 1U) != 0U;
     if (!quiescent || spu_busy) {
         LOGE("P2_STREAM_MODE_REJECT context=%s stream_status=0x%08x spu_status=0x%08x "
              "reason=not_quiescent_or_busy action=no_p2_data_plane_write",
@@ -2728,12 +2513,12 @@ static bool fpga_enforce_p2_stream_mode(const char * context,
     vpu_wr32(REG_STREAM_MODE, want_mode);
     ++g_p3_mode_switches;
     mmio_fence();
-    const uint32_t mode_readback = vpu_rd32(REG_STREAM_MODE);
-    const uint32_t stream_after = vpu_rd32(REG_SPU_STREAM_STATUS);
-    const uint32_t p3_after = vpu_rd32(REG_P3_STREAM_STATUS);
-    const bool split_matches = ((p3_after & P3_STATUS_SPLIT_ENABLE) != 0U) == (want_mode == 1U);
-    const bool mode_matches = (mode_readback & 1U) == want_mode && split_matches;
-    const bool still_quiescent = (stream_after & SPU_STREAM_STATUS_QUIESCENT) != 0U;
+    const uint32_t mode_readback   = vpu_rd32(REG_STREAM_MODE);
+    const uint32_t stream_after    = vpu_rd32(REG_SPU_STREAM_STATUS);
+    const uint32_t p3_after        = vpu_rd32(REG_P3_STREAM_STATUS);
+    const bool     split_matches   = ((p3_after & P3_STATUS_SPLIT_ENABLE) != 0U) == (want_mode == 1U);
+    const bool     mode_matches    = (mode_readback & 1U) == want_mode && split_matches;
+    const bool     still_quiescent = (stream_after & SPU_STREAM_STATUS_QUIESCENT) != 0U;
     if (!mode_matches || !still_quiescent) {
         LOGE("P2_STREAM_MODE_FAIL context=%s readback=0x%08x stream_status=0x%08x "
              "mode_matches=%d quiescent=%d action=no_p2_data_plane_write",
@@ -2760,11 +2545,9 @@ static void fpga_p3_split_scale_configure() {
 }
 
 static void fpga_p3_scratch_mmio_self_test() {
-    // Recheck ownership immediately before the first scratch store; admission's
-    // earlier snapshot cannot establish that the memories are still idle.
     const uint32_t stream = vpu_rd32(REG_SPU_STREAM_STATUS);
-    const uint32_t spu = vpu_rd32(REG_SPU_CTRL);
-    const uint32_t p3 = vpu_rd32(REG_P3_STREAM_STATUS);
+    const uint32_t spu    = vpu_rd32(REG_SPU_CTRL);
+    const uint32_t p3     = vpu_rd32(REG_P3_STREAM_STATUS);
     if ((stream & SPU_STREAM_STATUS_QUIESCENT) == 0U || (spu & 1U) != 0U ||
         (p3 & P3_STATUS_LOCK_VALID) != 0U) {
         fpga_fatal("P3 SCRATCH MMIO self-test ownership failed stream=0x%08x spu=0x%08x p3=0x%08x",
@@ -2791,7 +2574,7 @@ static void fpga_p3_scratch_mmio_self_test() {
     }
 }
 
-// ===== 7. Lượng tử hoá activation =====
+// ===== 7. Activation quantization =====
 
 static inline float fp16_to_fp32(uint16_t h) {
     const uint32_t s = (uint32_t) ((h >> 15) & 1U);
@@ -2841,11 +2624,7 @@ static bool quantize_activation_vector_to(const struct ggml_tensor *      src1,
     const int64_t nb   = k / VPU_QK8_0;
     const char *  base = (const char *) src1->data + m * src1->nb[1];
 
-    // The FPGA hook is entered before ggml-cpu converts src1 into its vec-dot
-    // type.  Use the exact same architecture-selected Q8_0 converter here so
-    // rounding and, critically, the FP16-stored block scale match the CPU
-    // kernel.  A private quantizer or an FP32 "exact" scale creates a different
-    // numerical backend and can accumulate hidden-state drift across layers.
+    // Uses GGML's own quantize_row_q8_0 below so rounding and FP16 scales match the CPU kernel.
     for (int64_t ib = 0; ib < nb; ++ib) {
         const float * block_base    = (const float *) (base + ib * VPU_QK8_0 * (int64_t) sizeof(float));
         float         block_max_abs = 0.0f;
@@ -2920,7 +2699,6 @@ static bool quantize_activation_vector_to(const struct ggml_tensor *      src1,
         }
     }
 
-    static_assert(sizeof(block_q8_0_t) == sizeof(block_q8_0), "FPGA/GGML Q8_0 layout mismatch");
     quantize_row_q8_0((const float *) base, out, k);
     if (stored_scales) {
         for (int64_t ib = 0; ib < nb; ++ib) {
@@ -2986,18 +2764,18 @@ static bool ensure_quantized_activation_matrix(const struct ggml_tensor *  src1,
     return true;
 }
 
-// ===== 8. Pack và pipeline =====
+// ===== 8. Packing and DMA pipeline =====
 
 static inline uint32_t fpga_p2_pack_scale_entry(uint16_t activation_scale, uint16_t weight_scale) {
     return (uint32_t) activation_scale | ((uint32_t) weight_scale << 16);
 }
 
-static bool fpga_p2_checked_scale_shape(int                   rows,
-                                        int                   group_blocks,
-                                        uint32_t              job_result_values,
-                                        uint32_t              job_result_words,
-                                        size_t                job_scale_bytes,
-                                        uint32_t              scale_off,
+static bool fpga_p2_checked_scale_shape(int                     rows,
+                                        int                     group_blocks,
+                                        uint32_t                job_result_values,
+                                        uint32_t                job_result_words,
+                                        size_t                  job_scale_bytes,
+                                        uint32_t                scale_off,
                                         fpga_p2_scale_shape_t * shape) {
     if (!shape || rows <= 0 || group_blocks <= 0 || (scale_off & 0xFU) != 0U) {
         return false;
@@ -3013,8 +2791,7 @@ static bool fpga_p2_checked_scale_shape(int                   rows,
         entries > std::numeric_limits<size_t>::max() - ((size_t) VPU_RESULT_PACK_LANES - 1U)) {
         return false;
     }
-    const size_t words =
-        (entries + (size_t) VPU_RESULT_PACK_LANES - 1U) / (size_t) VPU_RESULT_PACK_LANES;
+    const size_t words = (entries + (size_t) VPU_RESULT_PACK_LANES - 1U) / (size_t) VPU_RESULT_PACK_LANES;
     if (words == 0U || words > std::numeric_limits<uint32_t>::max() ||
         words > std::numeric_limits<size_t>::max() / 16U) {
         return false;
@@ -3046,20 +2823,14 @@ static inline size_t fpga_p3_scratch_bytes(int G) { return (((size_t) G + 7U) / 
 static bool fpga_p3_checked_scale_shape(int rows, int G, size_t * entries, size_t * bytes) {
     if (!entries || !bytes || rows <= 0 || rows > 256 || G <= 0 || G > 64) return false;
     const size_t count = (size_t) rows * (size_t) G;
-    const size_t size = fpga_p3_param_bytes(count);
+    const size_t size  = fpga_p3_param_bytes(count);
     if (size > P3_BANK_BYTES) return false;
     *entries = count;
-    *bytes = size;
+    *bytes   = size;
     return true;
 }
 
-// Canonical Protocol-2/VPU2 WEIGHT ABI.  The RTL consumes adjacent words for
-// an even/odd row pair at each beat, rather than a complete row followed by
-// the next row.  The final odd row always has an allocated, zero companion.
-
-// physical_row permits the sole padded companion row (physical_row == rows)
-// for odd logical row counts.  Logical data producers must pass row < rows.
-
+// For odd row counts, zero the padded companion row (physical_row == rows).
 static void fpga_weight_layout_zero_padded_companion(uint32_t base, int rows, int group_beats) {
     if ((rows & 1) == 0) {
         return;
@@ -3082,13 +2853,7 @@ static const block_q8_0_t * weight_block_from_base(const struct ggml_tensor * sr
     return (const block_q8_0_t *) row_base + block;
 }
 
-// Emits a complete range of pair-major VPU2 WEIGHT words.  This helper is
-// deliberately side-effect limited: it neither validates mapping addresses
-// nor touches DMA/IP state, logs, locks g_mutex, or aborts.  The caller has
-// already admitted the full WEIGHT payload and gives each producer a disjoint
-// contiguous pair range.
-
-// Copy a prevalidated pair range using the production destination store width.
+// Copies a prevalidated pair range from cached_words with 64-bit stores.
 static bool fpga_copy_weight_pair_range(const fpga_p2_pack_worker_task_t & task, size_t * written) {
     if (!task.cached_words || !task.dst_words || !written || task.rows <= 0 ||
         task.group_blocks <= 0 || task.group_blocks > INT_MAX / VPU_BLOCK_BEATS ||
@@ -3097,8 +2862,8 @@ static bool fpga_copy_weight_pair_range(const fpga_p2_pack_worker_task_t & task,
         ((uintptr_t) task.dst_words & 7U)) return false;
     const size_t words_per_pair = (size_t) task.group_beats * 8U;
     if (task.pair_end > SIZE_MAX / words_per_pair) return false;
-    const size_t begin = task.pair_begin * words_per_pair;
-    const size_t end = task.pair_end * words_per_pair;
+    const size_t begin          = task.pair_begin * words_per_pair;
+    const size_t end            = task.pair_end * words_per_pair;
     for (size_t i = begin; i < end; i += 2) {
         uint64_t value;
         memcpy(&value, task.cached_words + i, sizeof(value));
@@ -3124,36 +2889,39 @@ static void * fpga_p2_pack_worker_main(void * arg) {
         w.busy = true;
         pthread_mutex_unlock(&w.mutex);
 
-        const long long service0 = now_us();
-        size_t written_words = 0U;
-        size_t written_scale_entries = 0U;
-        const bool range_success = task.p3_scale ?
-            fpga_pack_direct_weight_p3scale_pair_range(
-                task.dst_words, task.p3_scale_halves, task.src0, task.weight_data_base,
-                task.row0, task.k_block0, task.rows, task.group_blocks, task.group_beats, task.pair_begin,
-                task.pair_end, true, &written_words, &written_scale_entries) : task.fused_scale ?
-            fpga_pack_direct_weight_scale_pair_range(
+        const long long service0              = now_us();
+        size_t          written_words         = 0U;
+        size_t          written_scale_entries = 0U;
+        bool            range_success;
+        if (task.p3_scale) {
+            range_success = fpga_pack_direct_weight_p3scale_pair_range(
+                task.dst_words, task.p3_scale_halves, task.src0, task.weight_data_base, task.row0, task.k_block0,
+                task.rows, task.group_blocks, task.group_beats, task.pair_begin, task.pair_end, true, &written_words,
+                &written_scale_entries);
+        } else if (task.fused_scale) {
+            range_success = fpga_pack_direct_weight_scale_pair_range(
                 task.dst_words, task.scale_words, task.src0, task.weight_data_base, task.activation_data_base,
                 task.row0, task.k_block0, task.rows, task.group_blocks, task.group_beats, task.pair_begin,
-                task.pair_end, true, &written_words, &written_scale_entries) :
-            (task.cached_words ? fpga_copy_weight_pair_range(task, &written_words) :
-             fpga_pack_direct_weight_pair_range(
+                task.pair_end, true, &written_words, &written_scale_entries);
+        } else if (task.cached_words) {
+            range_success = fpga_copy_weight_pair_range(task, &written_words);
+        } else {
+            range_success = fpga_pack_direct_weight_pair_range(
                 task.dst_words, task.src0, task.weight_data_base, task.row0, task.k_block0, task.rows,
-                task.group_blocks, task.group_beats, task.pair_begin, task.pair_end, true, &written_words));
-        const bool scale_count_ok = !(task.fused_scale || task.p3_scale) || written_scale_entries == task.expected_scale_entries;
+                task.group_blocks, task.group_beats, task.pair_begin, task.pair_end, true, &written_words);
+        }
+        const bool scale_count_ok =
+            !(task.fused_scale || task.p3_scale) || written_scale_entries == task.expected_scale_entries;
         const bool success = range_success && written_words == task.expected_words && scale_count_ok;
-        // Completion is never published before all volatile WEIGHT and SCALE
-        // stores are globally observed.  The caller performs its own DSB
-        // before DMA.
-        mmio_fence();
+        mmio_fence();  // stores globally visible before completion is published
         pthread_mutex_lock(&w.mutex);
-        w.busy = false;
-        w.completed_generation = task.generation;
-        w.completed_success = success;
-        w.completed_words = written_words;
+        w.busy                    = false;
+        w.completed_generation    = task.generation;
+        w.completed_success       = success;
+        w.completed_words         = written_words;
         w.completed_scale_entries = written_scale_entries;
-        w.completed_service_us = now_us() - service0;
-        w.completed_mono_us = monotonic_now_us();
+        w.completed_service_us    = now_us() - service0;
+        w.completed_mono_us       = monotonic_now_us();
         pthread_cond_broadcast(&w.done_cv);
         pthread_mutex_unlock(&w.mutex);
     }
@@ -3167,13 +2935,13 @@ static bool fpga_p2_pack_worker_start(int worker = 0) {
         pthread_mutex_unlock(&w.mutex);
         return false;
     }
-    w.stop_requested = false;
-    w.completed_generation = 0U;
-    w.completed_success = false;
-    w.completed_words = 0U;
+    w.stop_requested          = false;
+    w.completed_generation    = 0U;
+    w.completed_success       = false;
+    w.completed_words         = 0U;
     w.completed_scale_entries = 0U;
-    w.completed_service_us = 0;
-    w.completed_mono_us = 0;
+    w.completed_service_us    = 0;
+    w.completed_mono_us       = 0;
     const int create_rc = pthread_create(&w.thread, nullptr, fpga_p2_pack_worker_main, &w);
     if (create_rc == 0) {
         w.created = true;
@@ -3191,9 +2959,7 @@ static bool fpga_p2_pack_worker_next_generation(uint64_t * generation, bool reco
     const long long lock0 = now_us();
     pthread_mutex_lock(&w.mutex);
     const long long locked = now_us();
-    const bool ready = w.created && !w.stop_requested &&
-                       !w.task_pending && !w.busy &&
-                       w.next_generation != UINT64_MAX;
+    const bool ready = w.created && !w.stop_requested && !w.task_pending && !w.busy && w.next_generation != UINT64_MAX;
     if (ready) {
         *generation = ++w.next_generation;
     }
@@ -3214,8 +2980,7 @@ static bool fpga_p2_pack_worker_submit(const fpga_p2_pack_worker_task_t & task, 
     const long long lock0 = now_us();
     pthread_mutex_lock(&w.mutex);
     const long long locked = now_us();
-    if (!w.created || w.stop_requested || w.task_pending ||
-        w.busy || task.generation == 0U) {
+    if (!w.created || w.stop_requested || w.task_pending || w.busy || task.generation == 0U) {
         pthread_mutex_unlock(&w.mutex);
         return false;
     }
@@ -3224,14 +2989,9 @@ static bool fpga_p2_pack_worker_submit(const fpga_p2_pack_worker_task_t & task, 
     const long long unlock0 = now_us();
     pthread_mutex_unlock(&w.mutex);
     const long long unlocked = now_us();
-    // Publish the predicate before notifying so the awakened helper need not
-    // contend with this caller for the mutex. The helper tests task_pending
-    // under the same mutex before waiting, so an early notification cannot
-    // lose a task. Submission and cleanup are serialized by the owning g_mutex;
-    // the static condition variable remains alive throughout notification.
+    // Signal after unlock: the helper re-checks task_pending under the mutex, so no wakeup is lost.
     pthread_cond_signal(&w.task_cv);
     const long long signaled = now_us();
-    // Elapsed intervals may include OS descheduling; these are not CPU-only costs.
     if (record_dispatch) {
         g_pack_detail[PACK_SUBMIT_LOCK] += locked - lock0;
         g_pack_detail[PACK_SUBMIT_BODY] += unlock0 - locked;
@@ -3241,12 +3001,13 @@ static bool fpga_p2_pack_worker_submit(const fpga_p2_pack_worker_task_t & task, 
     return true;
 }
 
-static bool fpga_p2_pack_worker_wait(uint64_t generation,
-                                     size_t * words,
+static bool fpga_p2_pack_worker_wait(uint64_t    generation,
+                                     size_t *    words,
                                      long long * service_us,
                                      long long * wait_us,
-                                     size_t * scale_entries = nullptr,
-                                     long long * completion_mono_us = nullptr, int worker = 0) {
+                                     size_t *    scale_entries      = nullptr,
+                                     long long * completion_mono_us = nullptr,
+                                     int         worker             = 0) {
     if (worker < 0 || worker > 2) return false;
     auto & w = g_p2_pack_workers[worker];
     if (completion_mono_us) {
@@ -3260,8 +3021,7 @@ static bool fpga_p2_pack_worker_wait(uint64_t generation,
     while (w.created && w.completed_generation < generation) {
         (void) pthread_cond_wait(&w.done_cv, &w.mutex);
     }
-    const bool success = w.created && w.completed_generation == generation &&
-                         w.completed_success;
+    const bool success = w.created && w.completed_generation == generation && w.completed_success;
     *words = w.completed_words;
     if (scale_entries) {
         *scale_entries = w.completed_scale_entries;
@@ -3279,35 +3039,21 @@ static void fpga_p2_dma_pipeline_invalidate(fpga_p2_dma_pipeline_lookahead_t * l
     if (!lookahead) {
         return;
     }
-    if (lookahead->worker_submitted) {
-        size_t helper_words = 0U;
-        size_t helper_scales = 0U;
-        long long helper_service = 0;
-        long long helper_wait = 0;
-        const bool helper_done = fpga_p2_pack_worker_wait(lookahead->generation, &helper_words, &helper_service,
-                                                          &helper_wait, &helper_scales);
-        if (!helper_done) {
-            fpga_fatal("P2 DMA pipeline helper did not publish completion; refusing source-slot reuse");
+    bool *         submitted[3]  = { &lookahead->worker_submitted, &lookahead->worker1_submitted,
+                                     &lookahead->worker2_submitted };
+    const uint64_t generation[3] = { lookahead->generation, lookahead->generation1, lookahead->generation2 };
+    for (int worker = 0; worker < 3; ++worker) {
+        if (!*submitted[worker]) {
+            continue;
         }
-        lookahead->worker_submitted = false;
-    }
-    if (lookahead->worker1_submitted) {
-        size_t words = 0U, scales = 0U;
+        size_t    words = 0U, scales = 0U;
         long long service = 0, wait = 0;
-        if (!fpga_p2_pack_worker_wait(lookahead->generation1, &words, &service, &wait, &scales, nullptr, 1)) {
+        if (!fpga_p2_pack_worker_wait(generation[worker], &words, &service, &wait, &scales, nullptr, worker)) {
             fpga_fatal("P2 DMA pipeline helper did not publish completion; refusing source-slot reuse");
         }
-        lookahead->worker1_submitted = false;
+        *submitted[worker] = false;
     }
-    if (lookahead->worker2_submitted) {
-        size_t words = 0U, scales = 0U;
-        long long service = 0, wait = 0;
-        if (!fpga_p2_pack_worker_wait(lookahead->generation2, &words, &service, &wait, &scales, nullptr, 2)) {
-            fpga_fatal("P2 DMA pipeline helper did not publish completion; refusing source-slot reuse");
-        }
-        lookahead->worker2_submitted = false;
-    }
-    lookahead->valid = false;
+    lookahead->valid    = false;
     lookahead->consumed = false;
 }
 
@@ -3321,8 +3067,7 @@ struct fpga_p2_dma_pipeline_scope_guard {
     }
 };
 
-// Called under g_mutex during explicit cleanup.  A join error is surfaced to
-// the caller before any UIO DDR mapping can be invalidated.
+// Called under g_mutex during cleanup, before the DDR mapping is released.
 static bool fpga_p2_pack_worker_stop(int worker = 0) {
     if (worker < 0 || worker > 2) return false;
     auto & w = g_p2_pack_workers[worker];
@@ -3344,12 +3089,12 @@ static bool fpga_p2_pack_worker_stop(int worker = 0) {
     }
 
     pthread_mutex_lock(&w.mutex);
-    w.created = false;
-    w.stop_requested = false;
-    w.task_pending = false;
-    w.busy = false;
+    w.created                 = false;
+    w.stop_requested          = false;
+    w.task_pending            = false;
+    w.busy                    = false;
     w.completed_scale_entries = 0U;
-    w.completed_mono_us = 0;
+    w.completed_mono_us       = 0;
     pthread_mutex_unlock(&w.mutex);
     return true;
 }
@@ -3364,15 +3109,15 @@ static int packed_q8_group_blocks_for_rows(int rows, int remaining_blocks) {
     return std::max(1, blocks);
 }
 
-static bool fpga_p2_dma_pipeline_geometry(size_t rows,
-                                          size_t group_blocks,
-                                          int    group_beats,
+static bool fpga_p2_dma_pipeline_geometry(size_t   rows,
+                                          size_t   group_blocks,
+                                          int      group_beats,
                                           size_t * weight_bytes,
                                           size_t * scale_bytes,
                                           size_t * pair_count,
                                           size_t * words_per_pair,
                                           size_t * scale_entries,
-                                          bool p3 = false) {
+                                          bool     p3 = false) {
     if (!weight_bytes || !scale_bytes || !pair_count || !words_per_pair || !scale_entries || rows == 0U ||
         rows > (size_t) g_vpu_max_rows || group_blocks == 0U || group_blocks > (size_t) INT_MAX ||
         group_blocks > (size_t) INT_MAX / (size_t) VPU_BLOCK_BEATS || group_beats <= 0 ||
@@ -3391,17 +3136,15 @@ static bool fpga_p2_dma_pipeline_geometry(size_t rows,
     if (entries == 0U || entries > std::numeric_limits<size_t>::max() - ((size_t) VPU_RESULT_PACK_LANES - 1U)) {
         return false;
     }
-    const size_t result_words =
-        (entries + (size_t) VPU_RESULT_PACK_LANES - 1U) / (size_t) VPU_RESULT_PACK_LANES;
+    const size_t result_words = (entries + (size_t) VPU_RESULT_PACK_LANES - 1U) / (size_t) VPU_RESULT_PACK_LANES;
     if (result_words == 0U || result_words > std::numeric_limits<size_t>::max() / 16U) {
         return false;
     }
     const size_t scale = p3 ? fpga_p3_param_bytes(entries) : result_words * 16U;
     if (p3 && (group_blocks > 64U || scale > P3_BANK_BYTES)) return false;
-    const size_t pairs = (rows + 1U) / 2U;
+    const size_t pairs      = (rows + 1U) / 2U;
     const size_t pair_words = (size_t) group_beats * 8U;
-    if (pairs == 0U || pair_words == 0U ||
-        pairs > std::numeric_limits<size_t>::max() / pair_words ||
+    if (pairs == 0U || pair_words == 0U || pairs > std::numeric_limits<size_t>::max() / pair_words ||
         pairs * pair_words > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
         return false;
     }
@@ -3413,18 +3156,18 @@ static bool fpga_p2_dma_pipeline_geometry(size_t rows,
                     SPU_PARAM_BASE + (uint32_t) P2_PIPELINE_PL_SCALE_BYTES)) {
         return false;
     }
-    *weight_bytes = weight;
-    *scale_bytes = scale;
-    *pair_count = pairs;
+    *weight_bytes   = weight;
+    *scale_bytes    = scale;
+    *pair_count     = pairs;
     *words_per_pair = pair_words;
-    *scale_entries = entries;
+    *scale_entries  = entries;
     return true;
 }
 
 static bool fpga_p2_dma_pipeline_slot_ranges(uint32_t weight_src_off,
-                                              uint32_t scale_src_off,
-                                              size_t   weight_bytes,
-                                              size_t   scale_bytes) {
+                                             uint32_t scale_src_off,
+                                             size_t   weight_bytes,
+                                             size_t   scale_bytes) {
     if (weight_src_off < WEIGHT_BASE || weight_src_off >= WEIGHT_END ||
         scale_src_off < SPU_PARAM_BASE || scale_src_off >= SPU_PARAM_END ||
         (weight_src_off - WEIGHT_BASE) / P2_PIPELINE_WEIGHT_SLOT_BYTES >= P2_PIPELINE_WEIGHT_SLOT_COUNT ||
@@ -3432,23 +3175,17 @@ static bool fpga_p2_dma_pipeline_slot_ranges(uint32_t weight_src_off,
         return false;
     }
     const uint32_t weight_slot = (weight_src_off - WEIGHT_BASE) / P2_PIPELINE_WEIGHT_SLOT_BYTES;
-    const uint32_t scale_slot = (scale_src_off - SPU_PARAM_BASE) / P2_PIPELINE_SCALE_SLOT_BYTES;
-    if (weight_src_off != WEIGHT_BASE + weight_slot * P2_PIPELINE_WEIGHT_SLOT_BYTES ||
-        scale_src_off != SPU_PARAM_BASE + scale_slot * P2_PIPELINE_SCALE_SLOT_BYTES ||
-        weight_bytes == 0U || scale_bytes == 0U || weight_bytes > P2_PIPELINE_WEIGHT_SLOT_BYTES ||
-        scale_bytes > P2_PIPELINE_SCALE_SLOT_BYTES ||
-        !range_fits(weight_src_off, weight_bytes, WEIGHT_BASE + weight_slot * P2_PIPELINE_WEIGHT_SLOT_BYTES,
-                    WEIGHT_BASE + (weight_slot + 1U) * P2_PIPELINE_WEIGHT_SLOT_BYTES) ||
-        !range_fits(scale_src_off, scale_bytes, SPU_PARAM_BASE + scale_slot * P2_PIPELINE_SCALE_SLOT_BYTES,
-                    SPU_PARAM_BASE + (scale_slot + 1U) * P2_PIPELINE_SCALE_SLOT_BYTES)) {
-        return false;
-    }
-    return true;
+    const uint32_t scale_slot  = (scale_src_off - SPU_PARAM_BASE) / P2_PIPELINE_SCALE_SLOT_BYTES;
+    const uint32_t weight_slot_base = WEIGHT_BASE + weight_slot * P2_PIPELINE_WEIGHT_SLOT_BYTES;
+    const uint32_t scale_slot_base  = SPU_PARAM_BASE + scale_slot * P2_PIPELINE_SCALE_SLOT_BYTES;
+    return weight_src_off == weight_slot_base && scale_src_off == scale_slot_base &&
+           weight_bytes > 0U && weight_bytes <= P2_PIPELINE_WEIGHT_SLOT_BYTES &&
+           scale_bytes > 0U && scale_bytes <= P2_PIPELINE_SCALE_SLOT_BYTES &&
+           range_fits(weight_src_off, weight_bytes, weight_slot_base, weight_slot_base + P2_PIPELINE_WEIGHT_SLOT_BYTES) &&
+           range_fits(scale_src_off, scale_bytes, scale_slot_base, scale_slot_base + P2_PIPELINE_SCALE_SLOT_BYTES);
 }
 
-// Emit the small ACT window only after the previously launched job has been
-// drained.  WEIGHT and PARAM are prepared ahead of time, but ACT_BASE is
-// shared by both jobs and must never be overwritten while the old job reads it.
+// ACT_BASE is shared by both banks: write it only after the previous job has drained.
 static bool fpga_p2_dma_pipeline_prepare_activation(fpga_tile_job_t & job, fpga_stage_totals_t * totals) {
     if (!job.act_group || job.group_blocks <= 0 || job.group_beats <= 0 ||
         !range_fits(ACT_BASE, job.act_bytes, ACT_BASE, ACT_END) || !ddr_range_fits(ACT_BASE, job.act_bytes)) {
@@ -3456,17 +3193,17 @@ static bool fpga_p2_dma_pipeline_prepare_activation(fpga_tile_job_t & job, fpga_
     }
     const long long prep0 = now_us();
     if (job.event_prep_begin_us == 0) {
-        job.event_prep_begin_us = p2_event_now_us();
+        job.event_prep_begin_us = monotonic_now_us();
     }
     for (int gb = 0; gb < job.group_blocks; ++gb) {
         const block_q8_0_t & act = job.act_group[gb];
         for (int beat = 0; beat < VPU_BLOCK_BEATS; ++beat) {
             const uint32_t word_index = (uint32_t) gb * (uint32_t) VPU_BLOCK_BEATS + (uint32_t) beat;
-            write_i8x16_to_ddr(ACT_BASE + word_index * 16U, act.qs + beat * VPU_NUM_LANES);
+            ddr_write_i8x16(ACT_BASE + word_index * 16U, act.qs + beat * VPU_NUM_LANES);
         }
     }
     mmio_fence();
-    job.event_prep_done_us = p2_event_now_us();
+    job.event_prep_done_us = monotonic_now_us();
     const long long elapsed = now_us() - prep0;
     if (totals) {
         totals->prep_act_pack_us += elapsed;
@@ -3475,21 +3212,25 @@ static bool fpga_p2_dma_pipeline_prepare_activation(fpga_tile_job_t & job, fpga_
     return true;
 }
 
-// Rows covered by pairs [begin, end) of a tile with `rows` rows.
+// Scale entries for row pairs [begin, end) of a tile with `rows` rows.
 static size_t fpga_p2_pack_helper_scale_entries(size_t begin, size_t end, size_t rows, size_t group_blocks) {
     return (std::min(end * 2U, rows) - begin * 2U) * group_blocks;
 }
-// Contiguous, non-empty helper ranges. helpers==2 reproduces TASK F (p/2).
+
+// Splits pair_count into 3 contiguous ranges, or 2 when there are fewer than 3 pairs.
 static int fpga_p2_pack_helper_split(size_t pair_count, int helpers, size_t begin[3], size_t end[3]) {
     const int h = (helpers == 3 && pair_count >= 3U) ? 3 : 2;
     begin[0] = 0U;
     if (h == 2) {
         begin[1] = pair_count / 2U;
-        end[0] = begin[1]; end[1] = pair_count; begin[2] = end[2] = pair_count;
+        begin[2] = pair_count;
     } else {
-        begin[1] = pair_count / 3U; begin[2] = (2U * pair_count) / 3U;
-        end[0] = begin[1]; end[1] = begin[2]; end[2] = pair_count;
+        begin[1] = pair_count / 3U;
+        begin[2] = (2U * pair_count) / 3U;
     }
+    end[0] = begin[1];
+    end[1] = h == 2 ? pair_count : begin[2];
+    end[2] = pair_count;
     return h;
 }
 
@@ -3522,14 +3263,14 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
         ++g_p2_pack_dma_pipeline_rejected_jobs;
         return false;
     }
-    size_t weight_bytes = 0U;
-    size_t scale_bytes = 0U;
-    size_t pair_count = 0U;
-    size_t words_per_pair = 0U;
-    size_t scale_entries = 0U;
-    const int group_beats = group_blocks * VPU_BLOCK_BEATS;
-    if (!fpga_p2_dma_pipeline_geometry((size_t) rows, (size_t) group_blocks, group_beats,
-                                       &weight_bytes, &scale_bytes, &pair_count, &words_per_pair, &scale_entries, g_p3_matmul_active) ||
+    size_t    weight_bytes   = 0U;
+    size_t    scale_bytes    = 0U;
+    size_t    pair_count     = 0U;
+    size_t    words_per_pair = 0U;
+    size_t    scale_entries  = 0U;
+    const int group_beats    = group_blocks * VPU_BLOCK_BEATS;
+    if (!fpga_p2_dma_pipeline_geometry((size_t) rows, (size_t) group_blocks, group_beats, &weight_bytes, &scale_bytes,
+                                       &pair_count, &words_per_pair, &scale_entries, g_p3_matmul_active) ||
         pair_count < 2U || !fpga_p2_dma_pipeline_slot_ranges(weight_src_off, scale_src_off, weight_bytes, scale_bytes) ||
         !ddr_range_fits(weight_src_off, weight_bytes) || !ddr_range_fits(scale_src_off, scale_bytes)) {
         ++g_p2_pack_dma_pipeline_rejected_jobs;
@@ -3559,8 +3300,8 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
     candidate.pair_count             = pair_count;
     {
         size_t begin[3], end[3];
-        candidate.helper_count = fpga_p2_pack_helper_split(pair_count, P2_PACK_HELPERS, begin, end);
-        candidate.helper_pair_begin = begin[0];
+        candidate.helper_count       = fpga_p2_pack_helper_split(pair_count, P2_PACK_HELPERS, begin, end);
+        candidate.helper_pair_begin  = begin[0];
         candidate.helper1_pair_begin = begin[1];
         candidate.helper2_pair_begin = begin[2];
     }
@@ -3571,50 +3312,51 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
     candidate.weight_data_base       = weight_data_base;
     candidate.weight_words           = ddr_checked_u32_ptr(weight_src_off, weight_bytes);
     candidate.scale_words            = ddr_checked_u32_ptr(scale_src_off, scale_bytes);
-    candidate.job                    = {};
-    candidate.job.bank               = bank & 1;
-    candidate.job.job_id             = fpga_next_job_id();
-    candidate.job.tile_id             = tile_id;
-    candidate.job.tensor_id           = fpga_tensor_id_from_ptr(src0);
-    candidate.job.row0                = row0;
-    candidate.job.rows                = rows;
-    candidate.job.k_block0            = k_block0;
-    candidate.job.group_blocks        = group_blocks;
-    candidate.job.group_beats         = group_blocks * VPU_BLOCK_BEATS;
-    candidate.job.col                 = col;
-    candidate.job.act_bytes           = (size_t) candidate.job.group_beats * 16U;
-    candidate.job.weight_bytes        = weight_bytes;
-    candidate.job.scale_bytes         = scale_bytes;
-    candidate.job.spu_result_bytes    = (size_t) rows * 16U;
-    candidate.job.result_bytes        = (size_t) scale_shape.words * 16U;
-    candidate.job.result_values       = (uint32_t) scale_entries;
-    candidate.job.result_words        = (uint32_t) scale_shape.words;
-    // P3 scale_words counts PARAM words, independently of result_words.
-    candidate.job.scale_words         = (uint32_t) (scale_bytes / 16U);
-    candidate.job.p3_split_scale      = g_p3_matmul_active;
-    candidate.job.scratch_bytes       = g_p3_matmul_active ? fpga_p3_scratch_bytes(group_blocks) : 0U;
-    candidate.job.p3_act_group        = g_p3_matmul_active ? act_group : nullptr;
-    candidate.job.p3_scratch_valid    = nullptr;
-    candidate.job.weight_src_off      = weight_src_off;
-    candidate.job.scale_src_off       = scale_src_off;
-    candidate.job.p2_residency_slot   = P2_WEIGHT_RESIDENCY_NO_SLOT;
-    candidate.job.act_group            = act_group;
-    candidate.job.src0                 = src0;
-    candidate.job.event_prep_begin_us  = p2_event_now_us();
 
-    if (!range_fits(ACT_BASE, candidate.job.act_bytes, ACT_BASE, ACT_END) ||
-        !range_fits(RESULT_BASE, (size_t) candidate.job.result_words * 16U, RESULT_BASE, RESULT_END) ||
-        !range_fits(SPU_OUT_BASE, candidate.job.spu_result_bytes, SPU_OUT_BASE, SPU_OUT_END) ||
-        !ddr_range_fits(ACT_BASE, candidate.job.act_bytes) ||
-        !ddr_range_fits(RESULT_BASE, (size_t) candidate.job.result_words * 16U) ||
-        !ddr_range_fits(SPU_OUT_BASE, candidate.job.spu_result_bytes)) {
+    fpga_tile_job_t & job    = candidate.job;
+    job                      = {};
+    job.bank                 = bank & 1;
+    job.job_id               = fpga_next_job_id();
+    job.tile_id              = tile_id;
+    job.tensor_id            = fpga_tensor_id_from_ptr(src0);
+    job.row0                 = row0;
+    job.rows                 = rows;
+    job.k_block0             = k_block0;
+    job.group_blocks         = group_blocks;
+    job.group_beats          = group_blocks * VPU_BLOCK_BEATS;
+    job.col                  = col;
+    job.act_bytes            = (size_t) job.group_beats * 16U;
+    job.weight_bytes         = weight_bytes;
+    job.scale_bytes          = scale_bytes;
+    job.spu_result_bytes     = (size_t) rows * 16U;
+    job.result_bytes         = (size_t) scale_shape.words * 16U;
+    job.result_values        = (uint32_t) scale_entries;
+    job.result_words         = (uint32_t) scale_shape.words;
+    job.scale_words          = (uint32_t) (scale_bytes / 16U);  // PARAM words; differs from result_words in P3
+    job.p3_split_scale       = g_p3_matmul_active;
+    job.scratch_bytes        = g_p3_matmul_active ? fpga_p3_scratch_bytes(group_blocks) : 0U;
+    job.p3_act_group         = g_p3_matmul_active ? act_group : nullptr;
+    job.p3_scratch_valid     = nullptr;
+    job.weight_src_off       = weight_src_off;
+    job.scale_src_off        = scale_src_off;
+    job.p2_residency_slot    = P2_WEIGHT_RESIDENCY_NO_SLOT;
+    job.act_group            = act_group;
+    job.src0                 = src0;
+    job.event_prep_begin_us  = monotonic_now_us();
+
+    if (!range_fits(ACT_BASE, job.act_bytes, ACT_BASE, ACT_END) ||
+        !range_fits(RESULT_BASE, (size_t) job.result_words * 16U, RESULT_BASE, RESULT_END) ||
+        !range_fits(SPU_OUT_BASE, job.spu_result_bytes, SPU_OUT_BASE, SPU_OUT_END) ||
+        !ddr_range_fits(ACT_BASE, job.act_bytes) ||
+        !ddr_range_fits(RESULT_BASE, (size_t) job.result_words * 16U) ||
+        !ddr_range_fits(SPU_OUT_BASE, job.spu_result_bytes)) {
         ++g_p2_pack_dma_pipeline_rejected_jobs;
         return false;
     }
 
-    const size_t h0_end = candidate.helper1_pair_begin;
+    const size_t h0_end       = candidate.helper1_pair_begin;
     const size_t helper_words = (h0_end - candidate.helper_pair_begin) * words_per_pair;
-    const size_t helper_rows = std::min(h0_end * 2U, (size_t) rows) - candidate.helper_pair_begin * 2U;
+    const size_t helper_rows  = std::min(h0_end * 2U, (size_t) rows) - candidate.helper_pair_begin * 2U;
     if (helper_rows == 0U || helper_rows > std::numeric_limits<size_t>::max() / (size_t) group_blocks ||
         helper_words == 0U) {
         ++g_p2_pack_dma_pipeline_rejected_jobs;
@@ -3636,7 +3378,7 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
         return false;
     }
     fpga_p2_pack_worker_task_t task = {};
-    task.src0                    = src0;
+    task.src0                   = src0;
     task.weight_data_base       = weight_data_base;
     task.activation_data_base   = act_group;
     task.row0                   = row0;
@@ -3652,7 +3394,7 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
     task.scale_words            = candidate.scale_words;
     task.expected_scale_entries = fpga_p2_pack_helper_scale_entries(candidate.helper_pair_begin, h0_end, rows, group_blocks);
     task.fused_scale            = true;
-    task.p3_scale               = candidate.job.p3_split_scale;
+    task.p3_scale               = job.p3_split_scale;
     task.p3_scale_halves        = reinterpret_cast<volatile uint16_t *>(candidate.scale_words);
     if (!fpga_p2_pack_worker_submit(task, false)) {
         ++g_p2_pack_dma_pipeline_rejected_jobs;
@@ -3660,10 +3402,11 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
     }
     {
         fpga_p2_pack_worker_task_t task1 = task;
-        task1.pair_begin = candidate.helper1_pair_begin;
-        task1.pair_end = candidate.helper_count == 3 ? candidate.helper2_pair_begin : pair_count;
-        task1.expected_words = (task1.pair_end - task1.pair_begin) * words_per_pair;
-        task1.expected_scale_entries = fpga_p2_pack_helper_scale_entries(task1.pair_begin, task1.pair_end, rows, group_blocks);
+        task1.pair_begin                 = candidate.helper1_pair_begin;
+        task1.pair_end                   = candidate.helper_count == 3 ? candidate.helper2_pair_begin : pair_count;
+        task1.expected_words             = (task1.pair_end - task1.pair_begin) * words_per_pair;
+        task1.expected_scale_entries =
+            fpga_p2_pack_helper_scale_entries(task1.pair_begin, task1.pair_end, rows, group_blocks);
         task1.generation = generation1;
         if (!fpga_p2_pack_worker_submit(task1, false, 1)) {
             size_t words = 0U, scales = 0U;
@@ -3679,17 +3422,18 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
     }
     if (candidate.helper_count == 3) {
         fpga_p2_pack_worker_task_t task2 = task;
-        task2.pair_begin = candidate.helper2_pair_begin;
-        task2.pair_end = pair_count;
-        task2.expected_words = (task2.pair_end - task2.pair_begin) * words_per_pair;
-        task2.expected_scale_entries = fpga_p2_pack_helper_scale_entries(task2.pair_begin, task2.pair_end, rows, group_blocks);
+        task2.pair_begin                 = candidate.helper2_pair_begin;
+        task2.pair_end                   = pair_count;
+        task2.expected_words             = (task2.pair_end - task2.pair_begin) * words_per_pair;
+        task2.expected_scale_entries =
+            fpga_p2_pack_helper_scale_entries(task2.pair_begin, task2.pair_end, rows, group_blocks);
         task2.generation = generation2;
         if (!fpga_p2_pack_worker_submit(task2, false, 2)) {
             for (int worker = 0; worker < 2; ++worker) {
                 size_t words = 0U, scales = 0U;
                 long long service = 0, wait = 0;
-                if (!fpga_p2_pack_worker_wait(worker == 0 ? generation : generation1,
-                                               &words, &service, &wait, &scales, nullptr, worker)) {
+                if (!fpga_p2_pack_worker_wait(worker == 0 ? generation : generation1, &words, &service, &wait,
+                                              &scales, nullptr, worker)) {
                     fpga_fatal("P2 DMA pipeline helper did not publish completion; refusing source-slot reuse");
                 }
             }
@@ -3707,16 +3451,16 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
 }
 
 static bool fpga_p2_dma_pipeline_consume(fpga_p2_dma_pipeline_lookahead_t & lookahead,
-                                         fpga_tile_job_t &                   job,
-                                         fpga_stage_totals_t *                totals,
-                                         const struct ggml_tensor *             expected_src0,
-                                         const void *                           expected_weight_data_base,
-                                         int64_t                                expected_row0,
-                                         int                                      expected_rows,
-                                         int64_t                                expected_k_block0,
-                                         int                                      expected_group_blocks,
-                                         int64_t                                expected_col,
-                                         uint32_t                               expected_tile_id) {
+                                         fpga_tile_job_t &                  job,
+                                         fpga_stage_totals_t *              totals,
+                                         const struct ggml_tensor *         expected_src0,
+                                         const void *                       expected_weight_data_base,
+                                         int64_t                            expected_row0,
+                                         int                                expected_rows,
+                                         int64_t                            expected_k_block0,
+                                         int                                expected_group_blocks,
+                                         int64_t                            expected_col,
+                                         uint32_t                           expected_tile_id) {
     if (!lookahead.valid || lookahead.consumed || lookahead.worker_submitted || lookahead.worker1_submitted ||
         lookahead.worker2_submitted || lookahead.totals != totals ||
         lookahead.source_epoch != g_p2_weight_residency_epoch || lookahead.job.src0 != expected_src0 ||
@@ -3729,10 +3473,9 @@ static bool fpga_p2_dma_pipeline_consume(fpga_p2_dma_pipeline_lookahead_t & look
                                            lookahead.job.weight_bytes, lookahead.job.scale_bytes)) {
         return false;
     }
-    job = lookahead.job;
-    job.event_prep_begin_us = lookahead.job.event_prep_begin_us;
+    job                = lookahead.job;
     lookahead.consumed = true;
-    lookahead.valid = false;
+    lookahead.valid    = false;
     ++g_p2_pack_dma_pipeline_consumed_jobs;
     return true;
 }
@@ -3747,42 +3490,46 @@ static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t & loo
     fpga_dma_profile_finalize_begin();
     const long long finalize_mono0 = monotonic_now_us();
 
-    size_t helper_words = 0U;
-    size_t helper_scales = 0U;
-    long long helper_wait = 0;
+    size_t    helper_words               = 0U;
+    size_t    helper_scales              = 0U;
+    long long helper_wait                = 0;
     long long helper_publication_mono_us = 0;
     if (!fpga_p2_pack_worker_wait(lookahead.generation, &helper_words, &lookahead.helper_service_us, &helper_wait,
                                   &helper_scales, &helper_publication_mono_us)) {
         return false;
     }
     lookahead.worker_submitted = false;
-    size_t h1_words = 0U, h1_scales = 0U;
+    size_t    h1_words = 0U, h1_scales = 0U;
     long long h1_wait = 0, h1_pub = 0;
-    if (!fpga_p2_pack_worker_wait(lookahead.generation1, &h1_words, &lookahead.helper1_service_us,
-                                  &h1_wait, &h1_scales, &h1_pub, 1)) return false;
+    if (!fpga_p2_pack_worker_wait(lookahead.generation1, &h1_words, &lookahead.helper1_service_us, &h1_wait,
+                                  &h1_scales, &h1_pub, 1)) {
+        return false;
+    }
     lookahead.worker1_submitted = false;
-    size_t h2_words = 0U, h2_scales = 0U;
+    size_t    h2_words = 0U, h2_scales = 0U;
     long long h2_wait = 0, h2_pub = 0;
     if (lookahead.helper_count == 3) {
-        if (!fpga_p2_pack_worker_wait(lookahead.generation2, &h2_words, &lookahead.helper2_service_us,
-                                      &h2_wait, &h2_scales, &h2_pub, 2)) return false;
+        if (!fpga_p2_pack_worker_wait(lookahead.generation2, &h2_words, &lookahead.helper2_service_us, &h2_wait,
+                                      &h2_scales, &h2_pub, 2)) {
+            return false;
+        }
         lookahead.worker2_submitted = false;
     }
+    const int    rows   = lookahead.job.rows;
+    const int    gb     = lookahead.job.group_blocks;
     const size_t h0_end = lookahead.helper1_pair_begin;
-    const size_t helper_expected_words = (h0_end - lookahead.helper_pair_begin) * lookahead.words_per_pair;
-    const size_t helper_expected_scales = fpga_p2_pack_helper_scale_entries(
-        lookahead.helper_pair_begin, h0_end, lookahead.job.rows, lookahead.job.group_blocks);
     const size_t h1_end = lookahead.helper_count == 3 ? lookahead.helper2_pair_begin : lookahead.pair_count;
-    if (helper_words != helper_expected_words || helper_scales != helper_expected_scales) return false;
+    if (helper_words != (h0_end - lookahead.helper_pair_begin) * lookahead.words_per_pair ||
+        helper_scales != fpga_p2_pack_helper_scale_entries(lookahead.helper_pair_begin, h0_end, rows, gb)) {
+        return false;
+    }
     if (h1_words != (h1_end - lookahead.helper1_pair_begin) * lookahead.words_per_pair ||
-        h1_scales != fpga_p2_pack_helper_scale_entries(lookahead.helper1_pair_begin, h1_end,
-                                                       lookahead.job.rows, lookahead.job.group_blocks)) {
+        h1_scales != fpga_p2_pack_helper_scale_entries(lookahead.helper1_pair_begin, h1_end, rows, gb)) {
         return false;
     }
     if (lookahead.helper_count == 3 &&
         (h2_words != (lookahead.pair_count - lookahead.helper2_pair_begin) * lookahead.words_per_pair ||
-         h2_scales != fpga_p2_pack_helper_scale_entries(lookahead.helper2_pair_begin, lookahead.pair_count,
-                                                        lookahead.job.rows, lookahead.job.group_blocks))) {
+         h2_scales != fpga_p2_pack_helper_scale_entries(lookahead.helper2_pair_begin, lookahead.pair_count, rows, gb))) {
         return false;
     }
     if (helper_scales > lookahead.expected_scale_entries ||
@@ -3791,14 +3538,11 @@ static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t & loo
         helper_scales + h1_scales + h2_scales != lookahead.expected_scale_entries) {
         return false;
     }
-    const long long helper_service_total = lookahead.helper_service_us + lookahead.helper1_service_us + lookahead.helper2_service_us;
+    const long long helper_service_total =
+        lookahead.helper_service_us + lookahead.helper1_service_us + lookahead.helper2_service_us;
     const long long helper_wait_total = helper_wait + h1_wait + h2_wait;
-    helper_publication_mono_us = std::max(helper_publication_mono_us, std::max(h1_pub, h2_pub));
-    // scale_bytes is already the padded byte capacity of the source slot.
-    // Each entry occupies one uint32_t in the packed row-major table; do not
-    // multiply the byte-derived entry count by the number of 128-bit lanes a
-    // result word contains.  That would clear four times the admitted range
-    // and could overwrite the adjacent pipeline slot.
+    helper_publication_mono_us        = std::max(helper_publication_mono_us, std::max(h1_pub, h2_pub));
+    // Zero the unused tail of the scale slot (P3: u16 entries, P2: u32 entries).
     if (lookahead.job.p3_split_scale) {
         const size_t half_capacity = lookahead.job.scale_bytes / sizeof(uint16_t);
         if (lookahead.expected_scale_entries > half_capacity) return false;
@@ -3823,8 +3567,6 @@ static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t & loo
     g_p2_pack_offload_helper_bytes[1] += (uint64_t) h1_words * sizeof(uint32_t);
     g_p2_pack_offload_helper_bytes[2] += (uint64_t) h2_words * sizeof(uint32_t);
     g_p2_pack_offload_finalize_wait_us += helper_wait_total;
-    // This is caller-observed mutex/condition/scheduling elapsed time, not
-    // helper CPU service time; the latter is tracked separately above.
     if (helper_wait_total >= 0 && g_p2_pack_dma_pipeline_helper_wait_us <= LLONG_MAX - helper_wait_total) {
         g_p2_pack_dma_pipeline_helper_wait_us += helper_wait_total;
     }
@@ -3837,13 +3579,8 @@ static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t & loo
         }
     }
     if (lookahead.totals) {
-        // Helper service overlaps the current DMA.  Count only the host-side
-        // finalization wall time in the ordinary prep chart; the separate
-        // pipeline counters retain the overlapped work.
-        const long long finalize_wall_us = now_us() - finalize0;
-        lookahead.totals->prep_us += finalize_wall_us;
+        lookahead.totals->prep_us += now_us() - finalize0;  // helper work overlaps DMA; count only this wait
     }
-    // The main thread packs nothing, so its residual and callback bytes are 0.
     fpga_dma_profile_finalize_end(0, helper_wait_total, helper_service_total, 0, 0);
     return true;
 }
@@ -3859,23 +3596,25 @@ static void fpga_host_offload_configure() {
         fpga_fatal("%s must be 0 or 1", name);
         return false;
     };
-    g_p2_cycle_phases_enabled = flag("FPGA_P2_CYCLE_PHASES");
-    g_p2_weight_prefetch_jobs = 0;
-    g_p2_weight_prefetch_consumed = 0;
-    g_p2_weight_prefetch_bytes = 0;
-    g_p2_weight_prefetch_dma_us = 0;
+    g_p2_cycle_phases_enabled          = flag("FPGA_P2_CYCLE_PHASES");
+    g_p2_weight_prefetch_jobs          = 0;
+    g_p2_weight_prefetch_consumed      = 0;
+    g_p2_weight_prefetch_bytes         = 0;
+    g_p2_weight_prefetch_dma_us        = 0;
     g_p2_weight_prefetch_skip_geometry = 0;
-    g_p2_weight_prefetch_restarts = 0;
-    g_p2_weight_prefetch_hook_reads = 0;
-    g_p2_weight_prefetch_late_reads = 0;
-    g_zdma_lean_setup_desc = 0;
+    g_p2_weight_prefetch_restarts      = 0;
+    g_p2_weight_prefetch_hook_reads    = 0;
+    g_p2_weight_prefetch_late_reads    = 0;
     g_p2_weight_prefetch_partial_reads = 0;
-    g_p2_cycle_count = 0;
+    g_zdma_lean_setup_desc             = 0;
+    g_p2_cycle_count                   = 0;
     for (int i = 0; i < P2CP_COUNT; ++i) g_p2_cycle_us[i] = 0;
     fpga_q8_pack_set_pair_stores(k_fpga_pair_mem_ops);
     g_p2_pack_offload_jobs = 0;
-    g_p2_pack_offload_helper_us[0] = g_p2_pack_offload_helper_us[1] = g_p2_pack_offload_helper_us[2] = 0;
-    g_p2_pack_offload_helper_bytes[0] = g_p2_pack_offload_helper_bytes[1] = g_p2_pack_offload_helper_bytes[2] = 0;
+    for (int i = 0; i < 3; ++i) {
+        g_p2_pack_offload_helper_us[i]    = 0;
+        g_p2_pack_offload_helper_bytes[i] = 0;
+    }
     g_p2_pack_offload_finalize_wait_us = 0;
     LOGI("HOST_IO_CONFIG fixed=taskH pack_helpers=%d hook_read_rows=%d stp=%d ldp=%d cycle_phases=%d",
          P2_PACK_HELPERS, P2_HOOK_READ_ROWS, k_fpga_pair_mem_ops ? 1 : 0, k_fpga_pair_mem_ops ? 1 : 0,
@@ -3903,9 +3642,7 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         staging->group_blocks == group_blocks && staging->epoch == g_p2_weight_residency_epoch &&
         staging->weight_off == weight_stage_off && staging->scale_off == scale_stage_off;
     if (staging) {
-        // Every early return leaves reuse invalid. Publish only after the
-        // pack helper and the existing final publication fence complete.
-        staging->valid = false;
+        staging->valid = false;  // revalidated only after a successful pack
     }
     if (rows <= 0 || rows > g_vpu_max_rows || group_blocks <= 0) {
         LOGE("unsupported DMA-to-IP tiling case: rows=%d max_rows=%d group_blocks=%d", rows, g_vpu_max_rows,
@@ -3920,8 +3657,7 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
     }
 
     const uint32_t result_values = (uint32_t) rows * (uint32_t) group_blocks;
-    const uint32_t result_words =
-        (result_values + (uint32_t) VPU_RESULT_PACK_LANES - 1U) / (uint32_t) VPU_RESULT_PACK_LANES;
+    const uint32_t result_words  = (result_values + (uint32_t) VPU_RESULT_PACK_LANES - 1U) / (uint32_t) VPU_RESULT_PACK_LANES;
     if (result_words > (uint32_t) g_packed_q8_result_words) {
         LOGE("unsupported DMA-to-IP tiling case: result_words=%u cap=%d", result_words, g_packed_q8_result_words);
         return false;
@@ -3946,8 +3682,7 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         return false;
     }
 
-    job = {};
-
+    job                  = {};
     job.bank             = bank & 1;
     job.job_id           = fpga_next_job_id();
     job.tile_id          = tile_id;
@@ -3964,18 +3699,17 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
     job.spu_result_bytes = spu_result_bytes;
     job.result_bytes     = result_bytes;
     job.result_values    = result_values;
-    job.result_words     = result_words;
-    // P3 scale_words counts PARAM words; result_words keeps the raw result geometry.
-    job.scale_words      = (uint32_t) (scale_bytes / 16U);
-    job.p3_split_scale   = g_p3_matmul_active;
-    job.scratch_bytes    = g_p3_matmul_active ? fpga_p3_scratch_bytes(group_blocks) : 0U;
-    job.p3_act_group     = g_p3_matmul_active ? act_group : nullptr;
-    job.p3_scratch_valid = nullptr;
-    job.weight_src_off   = weight_stage_off;
-    job.scale_src_off    = scale_stage_off;
+    job.result_words      = result_words;
+    job.scale_words       = (uint32_t) (scale_bytes / 16U);  // PARAM words; differs from result_words in P3
+    job.p3_split_scale    = g_p3_matmul_active;
+    job.scratch_bytes     = g_p3_matmul_active ? fpga_p3_scratch_bytes(group_blocks) : 0U;
+    job.p3_act_group      = g_p3_matmul_active ? act_group : nullptr;
+    job.p3_scratch_valid  = nullptr;
+    job.weight_src_off    = weight_stage_off;
+    job.scale_src_off     = scale_stage_off;
     job.p2_residency_slot = P2_WEIGHT_RESIDENCY_NO_SLOT;
-    job.act_group        = act_group;
-    job.src0             = src0;
+    job.act_group         = act_group;
+    job.src0              = src0;
 
     if (!range_fits(scale_stage_off, scale_bytes, SPU_PARAM_BASE, SPU_PARAM_END) ||
         !ddr_range_fits(scale_stage_off, scale_bytes)) {
@@ -3997,17 +3731,13 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
             scale_stage_off);
         return false;
     }
-    // Admit the complete scale range before either direct producer can write.
     volatile uint32_t * const scale_words = ddr_checked_u32_ptr(scale_stage_off, job.scale_bytes);
 
+    // Prepare touches DDR staging only. Descriptor registers are not banked, so they are
+    // written at submit, after the previous job is retired.
     const long long prep0       = now_us();
-    const long long event_prep0 = p2_event_now_us();
+    const long long event_prep0 = monotonic_now_us();
     job.event_prep_begin_us     = event_prep0;
-    // Preparation owns only CPU-visible DDR staging.  In particular, never
-    // write the global descriptor register file here: the ping-pong scheduler
-    // may prepare N+1 while N is still executing, and descriptor metadata is
-    // not banked.  Submit performs the deferred descriptor/config commit only
-    // after the prior job has been drained, accumulated, and retired FREE.
 
     const long long weight_select0 = now_us();
     const uint32_t residency_slot =
@@ -4029,11 +3759,11 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
                  job.tile_id, residency_slot);
             return false;
         }
-        job.weight_src_off      = resident.qs_off;
-        job.p2_residency_hit    = true;
-        job.p2_residency_slot   = residency_slot;
-        job.p2_residency_epoch  = resident.epoch;
-        job.p2_residency_seal   = resident.seal;
+        job.weight_src_off     = resident.qs_off;
+        job.p2_residency_hit   = true;
+        job.p2_residency_slot  = residency_slot;
+        job.p2_residency_epoch = resident.epoch;
+        job.p2_residency_seal  = resident.seal;
     }
 
     const long long weight_select_us = now_us() - weight_select0;
@@ -4041,12 +3771,12 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         totals->prep_weight_select_us += weight_select_us;
     }
 
-    const bool direct_source = !job.p2_residency_hit;
-    const bool direct_reused = direct_source && reuse_direct_weight && staging->bytes == weight_bytes;
-    bool fused_direct_pack = false;
+    const bool      direct_source       = !job.p2_residency_hit;
+    const bool      direct_reused       = direct_source && reuse_direct_weight && staging->bytes == weight_bytes;
+    bool            fused_direct_pack   = false;
     const long long direct_weight_pack0 = direct_source && !direct_reused ? now_us() : 0;
     if (direct_source && !direct_reused) {
-        size_t direct_payload_bytes = 0;
+        size_t       direct_payload_bytes = 0;
         const size_t pair_count       = ((size_t) rows + 1U) / 2U;
         const size_t group_beats_size = (size_t) group_beats;
         if (pair_count > (size_t) INT_MAX / 2U || group_beats_size > std::numeric_limits<size_t>::max() / pair_count ||
@@ -4078,14 +3808,14 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
                 job.job_id, job.tile_id, pair_count, group_beats, words_per_pair, expected_words);
         }
 
-        size_t written_words = 0U;
+        size_t     written_words     = 0U;
         const bool use_parallel_pack = pair_count >= 2U && direct_payload_bytes >= FPGA_P2_PACK_PARALLEL_MIN_BYTES;
         if (use_parallel_pack) {
-            const long long dispatch0 = now_us();
-            const size_t main_pair_end = pair_count / 2U;
-            const size_t helper_words = (pair_count - main_pair_end) * words_per_pair;
-            const size_t main_scale_rows = main_pair_end * 2U;
-            const size_t helper_scale_rows = (size_t) rows - main_scale_rows;
+            const long long dispatch0         = now_us();
+            const size_t    main_pair_end     = pair_count / 2U;
+            const size_t    helper_words      = (pair_count - main_pair_end) * words_per_pair;
+            const size_t    main_scale_rows   = main_pair_end * 2U;
+            const size_t    helper_scale_rows = (size_t) rows - main_scale_rows;
             if (main_scale_rows > (size_t) rows ||
                 main_scale_rows > std::numeric_limits<size_t>::max() / (size_t) group_blocks ||
                 helper_scale_rows > std::numeric_limits<size_t>::max() / (size_t) group_blocks) {
@@ -4094,7 +3824,7 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
                     "split=%zu action=no_write_no_dma_no_start",
                     job.job_id, job.tile_id, rows, pair_count, main_pair_end);
             }
-            const size_t expected_main_scale_entries = main_scale_rows * (size_t) group_blocks;
+            const size_t expected_main_scale_entries   = main_scale_rows * (size_t) group_blocks;
             const size_t expected_helper_scale_entries = helper_scale_rows * (size_t) group_blocks;
             if (main_pair_end == 0U || helper_words == 0U || direct_payload_bytes > UINT64_MAX - g_p2_pack_parallel_bytes) {
                 fpga_fatal(
@@ -4112,13 +3842,13 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
                 src0, weight_data_base, row0, k_block0, rows, group_blocks, group_beats,
                 main_pair_end, pair_count, direct_weight_words, helper_words, generation,
             };
-            task.activation_data_base = act_group;
-            task.scale_words = scale_words;
+            task.activation_data_base   = act_group;
+            task.scale_words            = scale_words;
             task.expected_scale_entries = expected_helper_scale_entries;
-            task.fused_scale = direct_source && !direct_reused;
-            task.p3_scale = task.fused_scale && job.p3_split_scale;
-            task.p3_scale_halves = reinterpret_cast<volatile uint16_t *>(scale_words);
-            fused_direct_pack = task.fused_scale;
+            task.fused_scale            = true;  // this branch only runs for direct_source && !direct_reused
+            task.p3_scale               = job.p3_split_scale;
+            task.p3_scale_halves        = reinterpret_cast<volatile uint16_t *>(scale_words);
+            fused_direct_pack           = true;
             if (!fpga_p2_pack_worker_submit(task)) {
                 fpga_fatal(
                     "P2 direct WEIGHT helper submit failed job=%u tile=%u generation=%llu "
@@ -4128,46 +3858,37 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
 
             const long long main_pack0 = now_us();
             g_pack_detail[PACK_DISPATCH] += main_pack0 - dispatch0;
-            size_t main_words = 0U;
+            size_t main_words         = 0U;
             size_t main_scale_entries = 0U;
-            const bool main_ok = fused_direct_pack && job.p3_split_scale ?
-                fpga_pack_direct_weight_p3scale_pair_range(
-                    direct_weight_words, reinterpret_cast<volatile uint16_t *>(scale_words), src0, weight_data_base,
-                    row0, k_block0, rows, group_blocks, group_beats, 0U, main_pair_end, true,
-                    &main_words, &main_scale_entries) : fused_direct_pack ?
-                fpga_pack_direct_weight_scale_pair_range(
-                    direct_weight_words, scale_words, src0, weight_data_base, act_group, row0, k_block0, rows,
-                    group_blocks, group_beats, 0U, main_pair_end, true, &main_words, &main_scale_entries) :
-                fpga_pack_direct_weight_pair_range(
-                    direct_weight_words, src0, weight_data_base, row0, k_block0, rows, group_blocks, group_beats,
-                    0U, main_pair_end, true, &main_words);
+            const bool main_ok =
+                job.p3_split_scale ?
+                    fpga_pack_direct_weight_p3scale_pair_range(
+                        direct_weight_words, reinterpret_cast<volatile uint16_t *>(scale_words), src0, weight_data_base,
+                        row0, k_block0, rows, group_blocks, group_beats, 0U, main_pair_end, true, &main_words,
+                        &main_scale_entries) :
+                    fpga_pack_direct_weight_scale_pair_range(
+                        direct_weight_words, scale_words, src0, weight_data_base, act_group, row0, k_block0, rows,
+                        group_blocks, group_beats, 0U, main_pair_end, true, &main_words, &main_scale_entries);
             const long long main_pack_end = now_us();
-            const long long main_pack_us = main_pack_end - main_pack0;
-            // The caller publishes its prefix before it waits for the helper
-            // and performs the existing full-WEIGHT coherency sequence.
+            const long long main_pack_us  = main_pack_end - main_pack0;
             mmio_fence();
-            const long long caller_fence_end = now_us();
-            g_pack_detail[PACK_FENCE] += caller_fence_end - main_pack_end;
-            size_t helper_written_words = 0U;
-            size_t helper_scale_entries = 0U;
-            long long helper_service_us = 0;
-            long long caller_wait_us = 0;
+            g_pack_detail[PACK_FENCE] += now_us() - main_pack_end;
+            size_t     helper_written_words = 0U;
+            size_t     helper_scale_entries = 0U;
+            long long  helper_service_us    = 0;
+            long long  caller_wait_us       = 0;
             const bool helper_ok = fpga_p2_pack_worker_wait(generation, &helper_written_words, &helper_service_us,
-                                                              &caller_wait_us, fused_direct_pack ?
-                                                                                                  &helper_scale_entries :
-                                                                                                  nullptr);
+                                                            &caller_wait_us, &helper_scale_entries);
             if (!main_ok || !helper_ok || main_words != main_pair_end * words_per_pair ||
                 helper_written_words != helper_words || main_words > expected_words ||
                 helper_written_words > expected_words - main_words ||
-                (fused_direct_pack &&
-                 (main_scale_entries != expected_main_scale_entries ||
-                  helper_scale_entries != expected_helper_scale_entries))) {
+                main_scale_entries != expected_main_scale_entries ||
+                helper_scale_entries != expected_helper_scale_entries) {
                 fpga_fatal(
                     "P2 direct WEIGHT+SCALE parallel pack completion mismatch job=%u tile=%u generation=%llu "
                     "fused=%d main_ok=%d helper_ok=%d main_words=%zu helper_words=%zu expected_main=%zu "
                     "expected_helper=%zu main_scale_entries=%zu helper_scale_entries=%zu expected_main_scale=%zu "
-                    "expected_helper_scale=%zu "
-                    "action=no_dma_no_start",
+                    "expected_helper_scale=%zu action=no_dma_no_start",
                     job.job_id, job.tile_id, (unsigned long long) generation, fused_direct_pack ? 1 : 0,
                     main_ok ? 1 : 0, helper_ok ? 1 : 0, main_words, helper_written_words,
                     main_pair_end * words_per_pair, helper_words, main_scale_entries, helper_scale_entries,
@@ -4183,10 +3904,8 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
             g_pack_detail[PACK_WAIT] += caller_wait_us;
             g_pack_detail[PACK_HELPER] += helper_service_us;
             g_pack_detail[PACK_PARALLEL_JOBS]++;
-            if (fused_direct_pack) {
-                g_p2_pack_fused_jobs++;
-                g_p2_pack_fused_scale_entries += (long long) (main_scale_entries + helper_scale_entries);
-            }
+            g_p2_pack_fused_jobs++;
+            g_p2_pack_fused_scale_entries += (long long) (main_scale_entries + helper_scale_entries);
         } else {
             g_p2_pack_serial_threshold_skips++;
             const long long serial0 = now_us();
@@ -4222,18 +3941,11 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         g_p2_residency_avoided_cpu_pack_bytes += (long long) job.weight_bytes;
     }
 
-    // Fused direct jobs emitted every live scale entry in the two producer
-    // ranges above.  The scale timer therefore measures only residual padding
-    // and fence work for those jobs; direct-pack timing explicitly includes
-    // the fused live scale emission.
-    const long long scale_pack0 = now_us();
-    // Check the complete P2 PARAM range once before the first volatile
-    // store.  Every live entry is written exactly once; only the 0..3
-    // unused lanes in the final 128-bit word are cleared.
-    volatile uint32_t * scale_out = scale_words;
-    const auto store_scale_pair = [](volatile uint32_t * dst, uint32_t first, uint32_t second) {
+    // For fused jobs the scales are already written; this timer covers only padding and fences.
+    const long long     scale_pack0      = now_us();
+    volatile uint32_t * scale_out        = scale_words;
+    const auto          store_scale_pair = [](volatile uint32_t * dst, uint32_t first, uint32_t second) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-        // Callers align the pair before entering their two-entry loop.
         *reinterpret_cast<volatile uint64_t *>(dst) =
             static_cast<uint64_t>(first) | (static_cast<uint64_t>(second) << 32U);
 #else
@@ -4242,8 +3954,6 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
 #endif
     };
     if (!fused_direct_pack && job.p2_residency_hit) {
-        // The matmul lock keeps resident metadata stable throughout preparation.
-        // Validate the entire source before writing any scale entries.
         if (job.p2_residency_slot >= g_p2_resident_tiles.size() ||
             !fpga_p2_residency_host_metadata_shape_valid(g_p2_resident_tiles[job.p2_residency_slot]) ||
             g_p2_resident_tiles[job.p2_residency_slot].scale_count != scale_shape.entries) {
@@ -4327,14 +4037,13 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         const block_q8_0_t & act = act_group[gb];
         for (int beat = 0; beat < VPU_BLOCK_BEATS; ++beat) {
             const uint32_t word_index = (uint32_t) gb * (uint32_t) VPU_BLOCK_BEATS + (uint32_t) beat;
-            write_i8x16_to_ddr(ACT_BASE + word_index * 16U, act.qs + beat * VPU_NUM_LANES);
+            ddr_write_i8x16(ACT_BASE + word_index * 16U, act.qs + beat * VPU_NUM_LANES);
         }
     }
 
     mmio_fence();
     const long long act_pack_us = now_us() - act_pack0;
-    const long long event_prep_done = p2_event_now_us();
-    job.event_prep_done_us = event_prep_done;
+    job.event_prep_done_us      = monotonic_now_us();
 
     if (totals) {
         totals->prep_act_pack_us += act_pack_us;
@@ -4344,44 +4053,41 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         }
     }
     if (staging && direct_source) {
-        staging->src0 = src0;
-        staging->data = weight_data_base;
-        staging->ddr = g_ddr;
-        staging->row0 = row0;
-        staging->rows = rows;
-        staging->k_block0 = k_block0;
+        staging->src0         = src0;
+        staging->data         = weight_data_base;
+        staging->ddr          = g_ddr;
+        staging->row0         = row0;
+        staging->rows         = rows;
+        staging->k_block0     = k_block0;
         staging->group_blocks = group_blocks;
-        staging->bytes = weight_bytes;
-        staging->epoch = g_p2_weight_residency_epoch;
-        staging->weight_off = job.weight_src_off;
-        staging->scale_off = job.scale_src_off;
-        staging->valid = true;
+        staging->bytes        = weight_bytes;
+        staging->epoch        = g_p2_weight_residency_epoch;
+        staging->weight_off   = job.weight_src_off;
+        staging->scale_off    = job.scale_src_off;
+        staging->valid        = true;
     }
     return true;
 }
 
 static bool fpga_p2_scale_layout_case(int rows, int group_blocks) {
-    const size_t entries = (size_t) rows * (size_t) group_blocks;
-    const size_t words = (entries + (size_t) VPU_RESULT_PACK_LANES - 1U) / (size_t) VPU_RESULT_PACK_LANES;
-    const size_t bytes = words * 16U;
-    fpga_p2_scale_shape_t shape = {};
+    const size_t          entries = (size_t) rows * (size_t) group_blocks;
+    const size_t          words   = (entries + (size_t) VPU_RESULT_PACK_LANES - 1U) / (size_t) VPU_RESULT_PACK_LANES;
+    const size_t          bytes   = words * 16U;
+    fpga_p2_scale_shape_t shape   = {};
     if (!fpga_p2_checked_scale_shape(rows, group_blocks, (uint32_t) entries, (uint32_t) words, bytes, SPU_PARAM_BASE,
                                      &shape)) {
         return false;
     }
 
-    static constexpr size_t guard_words = 4U;
-    static constexpr uint32_t sentinel = 0xA55AA55AU;
+    static constexpr size_t   guard_words = 4U;
+    static constexpr uint32_t sentinel    = 0xA55AA55AU;
     std::vector<uint32_t> words_with_guards(guard_words + shape.words * (size_t) VPU_RESULT_PACK_LANES + guard_words,
                                             sentinel);
     uint32_t * const packed = words_with_guards.data() + guard_words;
     for (size_t linear = 0; linear < shape.entries; ++linear) {
         const uint16_t activation_scale = (uint16_t) (0x1000U | ((uint32_t) linear & 0x0FFFU));
         const uint16_t weight_scale     = (uint16_t) (0xA000U | ((uint32_t) linear & 0x0FFFU));
-        const size_t word                = linear / (size_t) VPU_RESULT_PACK_LANES;
-        const size_t lane                = linear % (size_t) VPU_RESULT_PACK_LANES;
-        packed[word * (size_t) VPU_RESULT_PACK_LANES + lane] =
-            fpga_p2_pack_scale_entry(activation_scale, weight_scale);
+        packed[linear] = fpga_p2_pack_scale_entry(activation_scale, weight_scale);
     }
     for (size_t linear = shape.entries; linear < shape.words * (size_t) VPU_RESULT_PACK_LANES; ++linear) {
         packed[linear] = 0U;
@@ -4396,10 +4102,8 @@ static bool fpga_p2_scale_layout_case(int rows, int group_blocks) {
     for (size_t linear = 0; linear < shape.entries; ++linear) {
         const uint16_t activation_scale = (uint16_t) (0x1000U | ((uint32_t) linear & 0x0FFFU));
         const uint16_t weight_scale     = (uint16_t) (0xA000U | ((uint32_t) linear & 0x0FFFU));
-        const uint32_t expected          = fpga_p2_pack_scale_entry(activation_scale, weight_scale);
-        const size_t word                = linear / (size_t) VPU_RESULT_PACK_LANES;
-        const size_t lane                = linear % (size_t) VPU_RESULT_PACK_LANES;
-        const uint32_t actual            = packed[word * (size_t) VPU_RESULT_PACK_LANES + lane];
+        const uint32_t expected         = fpga_p2_pack_scale_entry(activation_scale, weight_scale);
+        const uint32_t actual           = packed[linear];
         if (actual != expected || (uint16_t) actual != activation_scale ||
             (uint16_t) (actual >> 16) != weight_scale) {
             return false;
@@ -4414,8 +4118,6 @@ static bool fpga_p2_scale_layout_case(int rows, int group_blocks) {
 }
 
 static bool fpga_p2_scale_layout_self_test(void) {
-    // Modulo coverage, odd/even rows, a nontrivial multi-row shape, and the
-    // deployed maximum P2 tile all exercise the same host-only layout path.
     static constexpr int cases[][2] = {
         {1, 4}, {1, 1}, {1, 2}, {1, 3}, {3, 5}, {2, 6}, {7, 5}, {256, 64},
     };
@@ -4425,10 +4127,7 @@ static bool fpga_p2_scale_layout_self_test(void) {
         }
     }
 
-    uint32_t sentinels[8];
-    for (uint32_t & sentinel : sentinels) {
-        sentinel = 0xC33CC33CU;
-    }
+    // Invalid shapes must be rejected without touching the output.
     fpga_p2_scale_shape_t rejected = {17U, 19U, 23U, 29U};
     const bool rejected_shape =
         !fpga_p2_checked_scale_shape(0, 4, 0U, 0U, 0U, SPU_PARAM_BASE, &rejected) &&
@@ -4436,11 +4135,6 @@ static bool fpga_p2_scale_layout_self_test(void) {
         !fpga_p2_checked_scale_shape(1, 4, 4U, 2U, 16U, SPU_PARAM_BASE, &rejected) &&
         !fpga_p2_checked_scale_shape(1, 4, 3U, 1U, 16U, SPU_PARAM_BASE, &rejected) &&
         !fpga_p2_checked_scale_shape(1, 4, 4U, 1U, 16U, SPU_PARAM_BASE + 4U, &rejected);
-    for (uint32_t sentinel : sentinels) {
-        if (sentinel != 0xC33CC33CU) {
-            return false;
-        }
-    }
     return rejected_shape && rejected.entries == 17U && rejected.words == 19U && rejected.bytes == 23U &&
            rejected.tail_entries == 29U;
 }
@@ -4518,10 +4212,7 @@ static bool fpga_weight_layout_host_self_test(void) {
                 }
             }
 
-            // Compare the pre-V76 logical-row producer with V76's
-            // pair-major producer without touching DDR/MMIO.  Each logical
-            // source word is distinct, so this proves the exact byte layout
-            // as well as the final odd-row zero companion.
+            // The index-mapped emission must match a direct pair-major emission byte for byte.
             const size_t logical_words = (size_t) rows * (size_t) group_beats;
             if (logical_words > std::numeric_limits<size_t>::max() / 16U) {
                 LOGE("P2_LAYOUT_SELFTEST_FAIL reason=logical_source_overflow rows=%d group_beats=%d", rows,
@@ -4564,15 +4255,13 @@ static bool fpga_weight_layout_host_self_test(void) {
             for (size_t pair = 0; pair < pair_count; ++pair) {
                 const size_t even_row = pair * 2U;
                 const size_t odd_row  = even_row + 1U;
-                for (int beat = 0; beat < group_beats; ++beat) {
-                    const size_t logical_beat = (size_t) beat;
-                    const size_t off = (pair * (size_t) group_beats + logical_beat) * 32U;
+                for (size_t beat = 0; beat < (size_t) group_beats; ++beat) {
+                    const size_t off = (pair * (size_t) group_beats + beat) * 32U;
                     memcpy(pair_major_emission.data() + off,
-                           logical_source.data() + (even_row * (size_t) group_beats + logical_beat) * 16U, 16U);
+                           logical_source.data() + (even_row * (size_t) group_beats + beat) * 16U, 16U);
                     if (odd_row < (size_t) rows) {
                         memcpy(pair_major_emission.data() + off + 16U,
-                               logical_source.data() + (odd_row * (size_t) group_beats + logical_beat) * 16U,
-                               16U);
+                               logical_source.data() + (odd_row * (size_t) group_beats + beat) * 16U, 16U);
                     } else {
                         memset(pair_major_emission.data() + off + 16U, 0, 16U);
                     }
@@ -4677,21 +4366,13 @@ static bool fpga_p2_residency_host_metadata_shape_valid(const fpga_p2_resident_t
            tile.scale_count == tile.scale_bytes / sizeof(uint16_t);
 }
 
+// O(1) check: the scale vector was CRC-validated when the tile was built.
 static bool fpga_p2_residency_host_metadata_valid(const fpga_p2_resident_tile_t & tile) {
-    // Reuse is deliberately O(1): the sealed vector was read back and
-    // CRC-validated during build, and no mutable handle is exposed outside
-    // this mutex-protected directory.
-    if (!fpga_p2_residency_host_metadata_shape_valid(tile) ||
-        tile.metadata_validated_epoch == 0U || tile.metadata_validated_epoch != tile.epoch ||
-        tile.metadata_validated_epoch != g_p2_weight_residency_epoch) {
-        return false;
-    }
-    if (tile.metadata_seal == 0U ||
-        tile.metadata_seal != fpga_p2_residency_metadata_seal(tile.seal, tile.scale_crc32, tile.scale_count,
-                                                              tile.metadata_validated_epoch)) {
-        return false;
-    }
-    return true;
+    return fpga_p2_residency_host_metadata_shape_valid(tile) && tile.metadata_validated_epoch != 0U &&
+           tile.metadata_validated_epoch == tile.epoch &&
+           tile.metadata_validated_epoch == g_p2_weight_residency_epoch && tile.metadata_seal != 0U &&
+           tile.metadata_seal == fpga_p2_residency_metadata_seal(tile.seal, tile.scale_crc32, tile.scale_count,
+                                                                 tile.metadata_validated_epoch);
 }
 
 static bool fpga_p2_residency_host_metadata_valid_timed(const fpga_p2_resident_tile_t & tile) {
@@ -4799,11 +4480,8 @@ static size_t fpga_p2_residency_mismatch(const volatile uint8_t * src, const uin
     return bytes;
 }
 
-// Select an exact sealed slot or construct one in an unused range. No
-// descriptor, bank selector, START, or DMA programming occurs here.
-// A residency validation failure returns INVALID_SLOT so the caller fails
-// closed before direct-stage, DMA, or START. Ordinary capacity/collision
-// misses return NO_SLOT and directly stage the immutable source.
+// Returns a sealed slot (hit or new build), NO_SLOT on a capacity/collision miss
+// (caller stages directly), or INVALID_SLOT on validation failure (caller aborts).
 static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor * src0,
                                                         const void *               weight_data_base,
                                                         int64_t                    row0,
@@ -4907,9 +4585,7 @@ static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor 
         g_p2_residency_miss_capacity++;
         return P2_WEIGHT_RESIDENCY_NO_SLOT;
     }
-    // A build is optional. While the ping-pong scheduler owns either bank,
-    // decline immediately so residency never blocks waiting for a running
-    // descriptor to retire.
+    // Builds are optional: skip while the scheduler owns a bank instead of blocking.
     if (g_pingpong_scheduler_enabled) {
         mmio_fence();
         const uint32_t status_before = vpu_rd32(REG_STATUS);
@@ -5079,9 +4755,7 @@ static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor 
     if (pending.seal == 0U) pending.seal = 1U;
     pending.building = false;
     pending.sealed   = true;
-    // Publish this only after exact DDR readback, both CRCs, and the tile
-    // seal have completed.  Normal reuse may therefore trust the immutable
-    // vector count/seal without re-hashing the entire scale vector.
+    // Sealed after readback and CRC checks, so reuse can trust it without re-hashing.
     pending.metadata_validated_epoch = pending.epoch;
     pending.metadata_seal = fpga_p2_residency_metadata_seal(
         pending.seal, pending.scale_crc32, pending.scale_count, pending.metadata_validated_epoch);
@@ -5180,7 +4854,7 @@ static void fpga_p2_residency_log(const char * event, const char * fmt, ...) {
     fpga_log_finish_line(fp, true);
 }
 
-// ===== 10. Submit, drain, đọc kết quả =====
+// ===== 10. Submit, drain, result read =====
 
 static int64_t ddr_read_spu_q16_row(uint32_t off, uint16_t * row_id) {
     if ((off & 0x3U) != 0) {
@@ -5335,7 +5009,7 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
     mmio_fence();
     vpu_wr32(REG_CTRL, CTRL_START);
     mmio_fence();
-    job.event_launch_us = p2_event_now_us();
+    job.event_launch_us = monotonic_now_us();
     if (totals && job.handoff_prev_output_ready_us > 0 && job.event_launch_us >= job.handoff_prev_output_ready_us) {
         totals->scheduler_output_to_launch_us += job.event_launch_us - job.handoff_prev_output_ready_us;
         totals->scheduler_handoffs++;
@@ -5402,7 +5076,7 @@ static bool fpga_wait_and_drain_q8_tile_job(fpga_tile_job_t &     job,
         }
         if (totals) ++totals->p3_jobs;
     }
-    job.event_spu_finality_us = p2_event_now_us();
+    job.event_spu_finality_us = monotonic_now_us();
     if (totals && job.event_spu_finality_us > totals->last_ip_output_ready_mono_us) {
         totals->last_ip_output_ready_mono_us = job.event_spu_finality_us;
     }
@@ -5447,7 +5121,7 @@ static bool fpga_release_pl_scaled_q8_tile_job(fpga_tile_job_t & job, bool pendi
         return false;
     }
     job.hardware_released = true;
-    job.event_retire_us = p2_event_now_us();
+    job.event_retire_us = monotonic_now_us();
     return true;
 }
 
@@ -5678,9 +5352,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
     bool act_bank_valid[2] = { false, false };
     bool p3_scratch_valid[2] = { false, false };
     const uint32_t p3_reject_before = g_p3_matmul_active ? vpu_rd32(REG_P3_REJECT_COUNT) : 0U;
-    // B's input transfers do not touch A's completed DDR result. The single
-    // host thread consumes A before returning to any drain of B. No new DMA
-    // buffer, worker, or concurrent register owner is introduced.
+    // B's input DMA does not touch A's result window; A is consumed before B is drained.
     static_assert(ACT_END <= SPU_OUT_BASE && WEIGHT_END <= SPU_OUT_BASE &&
                       SPU_OUT_END <= SPU_PARAM_BASE,
                   "result overlap requires disjoint input/output DDR windows");
@@ -5705,9 +5377,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
         if (!g_p2_weight_residency_enabled || g_p2_residency_next_slot >= g_p2_resident_tiles.size()) {
             return true;
         }
-        // Previously the first tile of this row could build a resident entry
-        // with hardware idle. Keep that opportunity whenever its payload fits,
-        // even if it might already be resident. Do not change cache admission.
+        // The first tile of a row runs with hardware idle, so it may build a resident entry.
         const int blocks = packed_q8_group_blocks_for_rows(next_rows, (int) nb);
         size_t qs_padded = 0;
         size_t scales_padded = 0;
@@ -5730,9 +5400,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
     };
 
     const bool pipeline_route = g_p2_pack_dma_pipeline_enabled && m == 1;
-    // Keep the packed lookahead alive across both K and row loops.  The
-    // admission lambda may select the first tile of the next row when the
-    // existing overlap policy carries the current result forward.
+    // The lookahead spans K and row loops; it may hold the first tile of the next row.
     fpga_p2_dma_pipeline_lookahead_t lookahead = {};
     fpga_p2_dma_pipeline_scope_guard pipeline_guard{ &lookahead };
     const bool weight_prefetch = pipeline_route && overlap_results;
@@ -5749,9 +5417,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
             const int group_blocks     = packed_q8_group_blocks_for_rows(rows, remaining_blocks);
             const int group_beats      = group_blocks * VPU_BLOCK_BEATS;
 
-            // No staging identity survives a tile/tensor transition or an
-            // error return. Submit completes source DMA before next prepare;
-            // drain only writes the disjoint result window.
+            // Staging identity is reset per tile/tensor and on error.
             fpga_prompt_weight_staging_t staging;
             const auto admit_next_tile = [&](const fpga_tile_job_t & current) {
                 if (!pipeline_route || lookahead.valid || current.weight_bank_reused ||
@@ -5809,9 +5475,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     lookahead, src0, src0->data, next_act, next_row0, next_rows, next_k, next_group_blocks,
                     next_col, next_tile_id, (int) next_slot, totals, next_weight_off, next_scale_off);
             };
-            // Both banks start unknown for every row/K tile. Only this column
-            // loop writes their weights; ACT, scales, and result retirement
-            // do not modify weight RAM. No validity survives a return/retry.
+            // Bank weight contents are unknown at the start of each row/K tile.
             bool weight_bank_loaded[2] = { false, false };
             for (int64_t col = 0; col < m; ++col) {
                 const long long cp_top = (g_p2_cycle_phases_enabled && weight_prefetch) ? now_us() : 0;
@@ -5977,17 +5641,11 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                             }
                         }
                         if (running->row0 != row0) {
-                            // B is now executing, but accum still belongs to A.
-                            // Store A with its own row count (including tails)
-                            // before reusing the buffer. B cannot drain until the
-                            // next iteration, after this transition is complete.
+                            // B is running but accum still holds A: store A before reuse.
                             store_rows(running->row0, running->rows);
                             accum.assign((size_t) (m * rows), 0.0f);
                         }
-                        // Finalize the next tile only after A's pending result has
-                        // been accumulated and, at a row transition, stored.  The
-                        // helper still owns C's inactive DDR source slot, and the
-                        // scope guard joins it if this finalization fails.
+                        // Finalize the next tile only after A is accumulated (and stored at a row change).
                         if (lookahead.valid && !fpga_p2_dma_pipeline_finalize(lookahead)) {
                             fpga_p2_dma_pipeline_invalidate(&lookahead);
                             return false;
@@ -6133,14 +5791,10 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip(const struct ggml_tensor * src0,
     return false;
 }
 
-// ===== 12. API công khai =====
+// ===== 12. Public API =====
 
-// The FPGA hook owns the complete MUL_MAT result, so a wrong tensor stride
-// would otherwise corrupt the CPU allocator and only surface later as a
-// misleading "double free or corruption" during shutdown.  Calculate the
-// exact byte interval that the host will read/write before the first VPU
-// launch; this also lets the host reject an output that aliases a live F32
-// activation tensor.
+// Exact byte interval the hook will write in dst; checked before launch so a bad stride
+// or an output aliasing a live input is rejected instead of corrupting the heap.
 static bool fpga_tensor_access_range(const struct ggml_tensor *   tensor,
                                      int64_t                      dim0,
                                      int64_t                      dim1,
@@ -6264,11 +5918,7 @@ static bool fpga_validate_tensors(const struct ggml_tensor * src0,
         return false;
     }
     if (fpga_tensor_ranges_overlap(src1_range, dst_range)) {
-        // Q, K, and V consume the same normalized activation tensor in the
-        // Gemma graph.  An accelerator path cannot own a dst interval that
-        // overlaps that live input; it would turn a valid later K/V input into
-        // unrelated result bits.  The native CPU route has no such ownership
-        // transfer, so reject this layout rather than silently corrupt it.
+        // Q/K/V share this input; writing dst over it would corrupt the later K/V matmuls.
         *reason = "unsupported DMA-to-IP tiling case: destination aliases live F32 activation storage";
         return false;
     }
@@ -6287,11 +5937,7 @@ int fpga_init(void) {
     const bool all_mapped = dma_mapped && vpu_mapped && ddr_mapped;
     const bool any_mapped = dma_mapped || vpu_mapped || ddr_mapped;
 
-    // main.cpp can initialize the host before ggml-cpu's pthread_once path
-    // reaches here.  A completed host is immutable on re-entry: do not parse
-    // mutable environment policy, reset counters, remap, touch MMIO,
-    // or change ZDMA ownership.  The marker intentionally uses only retained
-    // host state, so re-entry itself performs no board access.
+    // Init may run twice (main.cpp and ggml-cpu); re-entry after success is a no-op.
     if (g_fpga_init_complete) {
         if (!all_mapped) {
             fpga_fatal(
@@ -6616,10 +6262,7 @@ int fpga_init(void) {
     // The first bounded P2 tile owns all VPU-to-SPU data-plane traffic.
     fpga_p2_init_breadcrumb("phase=data_plane_selftests skipped reason=p2_passive_init");
 
-    // The helper is admitted only after all mappings, identity checks, and
-    // host layout self-tests have passed.  A creation failure is fail-closed:
-    // release the outer lock, tear down the just-created mappings, then abort
-    // without advertising a ready hardware route.
+    // Helpers start after all checks pass; a creation failure unmaps and aborts.
     if (!fpga_p2_pack_worker_start()) {
         pthread_mutex_unlock(&g_mutex);
         fpga_cleanup();
@@ -6676,10 +6319,7 @@ void fpga_cleanup(void) {
     fpga_log_section("Dọn dẹp tài nguyên và số liệu tổng kết cuối cùng");
     fpga_dma_profile_finish();
 
-    // No local source establishes a safe software abort/reset sequence for an
-    // in-flight ZDMA descriptor.  Therefore cleanup must observe the
-    // documented hardware-cleared CTRL2.EN state before invalidating DDR
-    // metadata or unmapping any participant in the transfer.
+    // There is no safe ZDMA abort, so wait for hardware to clear CTRL2.EN before unmapping.
     if (dma_is_mapped() && !zdma_wait_channel_disabled("cleanup", "before_unmap")) {
         pthread_mutex_unlock(&g_mutex);
         fpga_fatal(
@@ -6687,9 +6327,7 @@ void fpga_cleanup(void) {
             "intentionally left owned by the process. No undocumented reset/abort write was issued");
     }
 
-    // The helper has no DMA ownership, but it can still hold a volatile DDR
-    // pointer.  Join it before touching any DDR cache metadata or unmapping
-    // the aperture.  A failed join deliberately leaves all mappings intact.
+    // Helpers may hold DDR pointers: join them before unmapping (mappings stay if join fails).
     if (!fpga_p2_pack_worker_stop(2) || !fpga_p2_pack_worker_stop(1) || !fpga_p2_pack_worker_stop()) {
         pthread_mutex_unlock(&g_mutex);
         fpga_fatal(
@@ -6959,9 +6597,7 @@ extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,
         return 0;
     }
 
-    // Only count the single thread that owns this matmul result.  The GGML
-    // CPU scheduler may call the hook from multiple workers, but non-zero
-    // workers return success below without launching their own VPU job.
+    // Count only thread 0; other workers return without launching a job.
     const bool q8_f32_f32_candidate = src0 && src1 && dst && src0->type == GGML_TYPE_Q8_0 &&
                                       src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     if (ith == 0) {
@@ -7061,7 +6697,7 @@ extern "C" void fpga_reset_kv_cache(void) {
     pthread_mutex_unlock(&g_mutex);
 }
 
-// ===== 13. Bảng log tổng hợp =====
+// ===== 13. Summary log tables =====
 
 static fpga_pack_breakdown_log_t fpga_pack_detail_record(
         const std::array<long long, PACK_DETAIL_COUNT> & d) {
