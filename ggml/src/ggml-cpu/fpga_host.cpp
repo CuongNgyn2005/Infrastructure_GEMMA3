@@ -554,6 +554,9 @@ static long long              g_activation_cache_misses       = 0;
 static long long              g_weight_cache_misses           = 0;
 static long long              g_weight_pack_us                = 0;
 static long long              g_vocab_projection_bypass_count = 0;
+static long long              g_vocab_tail_start_us           = 0;  // set at the decode vocab bypass
+static long long              g_vocab_tail_us                 = 0;
+static long long              g_vocab_tail_tokens             = 0;
 
 static int      g_vpu_max_rows                  = VPU_DEFAULT_ROWS;
 static int      g_vpu_max_beats                 = VPU_DEFAULT_BEATS;
@@ -618,6 +621,7 @@ static long long         g_p2_residency_direct_weight_pack_us         = 0;
 static uint64_t          g_p2_residency_direct_weight_pack_bytes      = 0;
 static int               g_p2_pack_workers_active                     = 2;
 static long long         g_p2_pack_parallel_jobs                      = 0;
+static long long g_p2_first_tile_4way_jobs = 0;
 static uint64_t          g_p2_pack_parallel_bytes                     = 0;
 static long long         g_p2_pack_serial_threshold_skips             = 0;
 static long long         g_p2_pack_main_us                            = 0;
@@ -644,6 +648,18 @@ enum fpga_pack_detail_field {
 static std::array<long long, PACK_DETAIL_COUNT> g_pack_detail = {};
 static std::array<long long, PACK_DETAIL_COUNT> g_pack_detail_snapshot = {};
 static std::array<long long, PACK_DETAIL_COUNT> g_pack_detail_decode = {};
+
+// Spin-then-block handshake. A helper polls for its next task and the scheduler polls for a
+// helper result before falling back to the condition variable. The mutex-protected fields stay
+// the source of truth; the atomics below only let each side skip the sleep.
+static constexpr long long P2_HELPER_SPIN_US   = 100;
+static constexpr long long P2_FINALIZE_SPIN_US = 400;
+
+static inline void fpga_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
 
 // A prevalidated, disjoint WEIGHT (and optional SCALE) range in DDR. The caller starts
 // DMA only after it sees completion for the matching generation.
@@ -686,6 +702,10 @@ typedef struct {
     size_t completed_scale_entries = 0;
     long long completed_service_us = 0;
     long long completed_mono_us = 0;
+    std::atomic<bool>      task_hint{ false };  // set true after unlock in submit; cleared under mutex
+    std::atomic<uint64_t>  done_hint{ 0 };      // stored after unlock when a result is published
+    std::atomic<long long> spin_takes{ 0 };     // tasks taken without sleeping
+    std::atomic<long long> sleep_takes{ 0 };    // tasks taken after pthread_cond_wait
 } fpga_p2_pack_worker_state_t;
 static fpga_p2_pack_worker_state_t g_p2_pack_workers[3] = {};
 static long long         g_p2_residency_avoided_cpu_pack_bytes        = 0;
@@ -735,6 +755,8 @@ static long long g_p2_pack_offload_jobs                = 0;
 static long long g_p2_pack_offload_helper_us[3]        = {};
 static uint64_t  g_p2_pack_offload_helper_bytes[3]     = {};
 static long long g_p2_pack_offload_finalize_wait_us    = 0;
+static long long g_p2_wait_spin_hits = 0;  // pack_worker_wait returned without sleeping
+static long long g_p2_wait_sleeps    = 0;
 static bool      g_p3_matmul_active                    = false;
 static long long g_p3_mode_switches                    = 0;
 static long long g_p3_graph_mode_switches_start        = 0;
@@ -2876,8 +2898,14 @@ static bool fpga_copy_weight_pair_range(const fpga_p2_pack_worker_task_t & task,
 static void * fpga_p2_pack_worker_main(void * arg) {
     auto & w = *static_cast<fpga_p2_pack_worker_state_t *>(arg);
     for (;;) {
+        const long long spin0 = monotonic_now_us();
+        while (!w.task_hint.load(std::memory_order_acquire) && monotonic_now_us() - spin0 < P2_HELPER_SPIN_US) {
+            fpga_cpu_relax();
+        }
         pthread_mutex_lock(&w.mutex);
+        bool slept = false;
         while (!w.stop_requested && !w.task_pending) {
+            slept = true;
             (void) pthread_cond_wait(&w.task_cv, &w.mutex);
         }
         if (w.stop_requested) {
@@ -2886,8 +2914,10 @@ static void * fpga_p2_pack_worker_main(void * arg) {
         }
         const fpga_p2_pack_worker_task_t task = w.task;
         w.task_pending = false;
+        w.task_hint.store(false, std::memory_order_relaxed);
         w.busy = true;
         pthread_mutex_unlock(&w.mutex);
+        (slept ? w.sleep_takes : w.spin_takes).fetch_add(1, std::memory_order_relaxed);
 
         const long long service0              = now_us();
         size_t          written_words         = 0U;
@@ -2924,6 +2954,7 @@ static void * fpga_p2_pack_worker_main(void * arg) {
         w.completed_mono_us       = monotonic_now_us();
         pthread_cond_broadcast(&w.done_cv);
         pthread_mutex_unlock(&w.mutex);
+        w.done_hint.store(task.generation, std::memory_order_release);
     }
 }
 
@@ -2942,6 +2973,8 @@ static bool fpga_p2_pack_worker_start(int worker = 0) {
     w.completed_scale_entries = 0U;
     w.completed_service_us    = 0;
     w.completed_mono_us       = 0;
+    w.task_hint.store(false, std::memory_order_relaxed);
+    w.done_hint.store(0U, std::memory_order_relaxed);
     const int create_rc = pthread_create(&w.thread, nullptr, fpga_p2_pack_worker_main, &w);
     if (create_rc == 0) {
         w.created = true;
@@ -2989,6 +3022,7 @@ static bool fpga_p2_pack_worker_submit(const fpga_p2_pack_worker_task_t & task, 
     const long long unlock0 = now_us();
     pthread_mutex_unlock(&w.mutex);
     const long long unlocked = now_us();
+    w.task_hint.store(true, std::memory_order_release);
     // Signal after unlock: the helper re-checks task_pending under the mutex, so no wakeup is lost.
     pthread_cond_signal(&w.task_cv);
     const long long signaled = now_us();
@@ -3017,6 +3051,16 @@ static bool fpga_p2_pack_worker_wait(uint64_t    generation,
         return false;
     }
     const long long wait0 = now_us();
+    const long long spin0 = monotonic_now_us();
+    while (w.done_hint.load(std::memory_order_acquire) < generation &&
+           monotonic_now_us() - spin0 < P2_FINALIZE_SPIN_US) {
+        fpga_cpu_relax();
+    }
+    if (w.done_hint.load(std::memory_order_acquire) >= generation) {
+        g_p2_wait_spin_hits++;
+    } else {
+        g_p2_wait_sleeps++;
+    }
     pthread_mutex_lock(&w.mutex);
     while (w.created && w.completed_generation < generation) {
         (void) pthread_cond_wait(&w.done_cv, &w.mutex);
@@ -3092,6 +3136,7 @@ static bool fpga_p2_pack_worker_stop(int worker = 0) {
     w.created                 = false;
     w.stop_requested          = false;
     w.task_pending            = false;
+    w.task_hint.store(false, std::memory_order_relaxed);
     w.busy                    = false;
     w.completed_scale_entries = 0U;
     w.completed_mono_us       = 0;
@@ -3616,6 +3661,8 @@ static void fpga_host_offload_configure() {
         g_p2_pack_offload_helper_bytes[i] = 0;
     }
     g_p2_pack_offload_finalize_wait_us = 0;
+    g_p2_wait_spin_hits = 0;
+    g_p2_wait_sleeps = 0;
     LOGI("HOST_IO_CONFIG fixed=taskH pack_helpers=%d hook_read_rows=%d stp=%d ldp=%d cycle_phases=%d",
          P2_PACK_HELPERS, P2_HOOK_READ_ROWS, k_fpga_pair_mem_ops ? 1 : 0, k_fpga_pair_mem_ops ? 1 : 0,
          g_p2_cycle_phases_enabled ? 1 : 0);
@@ -3810,7 +3857,103 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
 
         size_t     written_words     = 0U;
         const bool use_parallel_pack = pair_count >= 2U && direct_payload_bytes >= FPGA_P2_PACK_PARALLEL_MIN_BYTES;
-        if (use_parallel_pack) {
+        if (use_parallel_pack && job.p3_split_scale && pair_count >= 4U) {
+            if (direct_payload_bytes > UINT64_MAX - g_p2_pack_parallel_bytes) {
+                fpga_fatal("P2 first-tile 4-way pack byte counter overflow job=%u tile=%u payload=%zu "
+                           "action=no_write_no_dma_no_start", job.job_id, job.tile_id, direct_payload_bytes);
+            }
+            const long long dispatch0 = now_us();
+            size_t part_begin[4];
+            size_t part_end[4];
+            for (int part = 0; part < 4; ++part) {
+                part_begin[part] = (pair_count * (size_t) part) / 4U;
+                part_end[part]   = (pair_count * (size_t) (part + 1)) / 4U;
+            }
+            volatile uint16_t * scale_halves = reinterpret_cast<volatile uint16_t *>(scale_words);
+            uint64_t generation[3] = { 0U, 0U, 0U };
+            fused_direct_pack = true;
+            for (int worker = 0; worker < 3; ++worker) {
+                const int part = worker + 1;
+                if (!fpga_p2_pack_worker_next_generation(&generation[worker], true, worker)) {
+                    fpga_fatal("P2 first-tile helper %d is unavailable before pack job=%u tile=%u "
+                               "action=no_write_no_dma_no_start", worker, job.job_id, job.tile_id);
+                }
+                fpga_p2_pack_worker_task_t task = {
+                    src0, weight_data_base, row0, k_block0, rows, group_blocks, group_beats,
+                    part_begin[part], part_end[part], direct_weight_words,
+                    (part_end[part] - part_begin[part]) * words_per_pair, generation[worker],
+                };
+                task.activation_data_base   = act_group;
+                task.scale_words            = scale_words;
+                task.expected_scale_entries = fpga_p2_pack_helper_scale_entries(
+                    part_begin[part], part_end[part], (size_t) rows, (size_t) group_blocks);
+                task.fused_scale            = true;
+                task.p3_scale               = true;
+                task.p3_scale_halves        = scale_halves;
+                if (!fpga_p2_pack_worker_submit(task, true, worker)) {
+                    fpga_fatal("P2 first-tile helper %d submit failed job=%u tile=%u generation=%llu "
+                               "action=no_write_no_dma_no_start", worker, job.job_id, job.tile_id,
+                               (unsigned long long) generation[worker]);
+                }
+            }
+            const long long main_pack0 = now_us();
+            g_pack_detail[PACK_DISPATCH] += main_pack0 - dispatch0;
+            size_t     main_words         = 0U;
+            size_t     main_scale_entries = 0U;
+            const bool main_ok = fpga_pack_direct_weight_p3scale_pair_range(
+                direct_weight_words, scale_halves, src0, weight_data_base, row0, k_block0, rows, group_blocks,
+                group_beats, part_begin[0], part_end[0], true, &main_words, &main_scale_entries);
+            const long long main_pack_end = now_us();
+            const long long main_pack_us  = main_pack_end - main_pack0;
+            mmio_fence();
+            g_pack_detail[PACK_FENCE] += now_us() - main_pack_end;
+            size_t    helper_words_sum   = 0U;
+            size_t    helper_scales_sum  = 0U;
+            long long helper_service_sum = 0;
+            long long caller_wait_sum    = 0;
+            bool      helpers_ok         = true;
+            for (int worker = 0; worker < 3; ++worker) {
+                const int part    = worker + 1;
+                size_t    words   = 0U;
+                size_t    scales  = 0U;
+                long long service = 0;
+                long long wait    = 0;
+                const bool ok = fpga_p2_pack_worker_wait(generation[worker], &words, &service, &wait, &scales,
+                                                         nullptr, worker);
+                helpers_ok = helpers_ok && ok &&
+                             words == (part_end[part] - part_begin[part]) * words_per_pair &&
+                             scales == fpga_p2_pack_helper_scale_entries(part_begin[part], part_end[part],
+                                                                         (size_t) rows, (size_t) group_blocks);
+                helper_words_sum += words;
+                helper_scales_sum += scales;
+                helper_service_sum += service;
+                caller_wait_sum += wait;
+            }
+            if (!main_ok || !helpers_ok || main_words != part_end[0] * words_per_pair ||
+                main_scale_entries != fpga_p2_pack_helper_scale_entries(0U, part_end[0], (size_t) rows,
+                                                                        (size_t) group_blocks) ||
+                main_words + helper_words_sum != expected_words ||
+                main_scale_entries + helper_scales_sum != (size_t) rows * (size_t) group_blocks) {
+                fpga_fatal("P2 first-tile 4-way pack completion mismatch job=%u tile=%u main_ok=%d helpers_ok=%d "
+                           "main_words=%zu helper_words=%zu expected_words=%zu main_scales=%zu helper_scales=%zu "
+                           "action=no_dma_no_start",
+                           job.job_id, job.tile_id, main_ok ? 1 : 0, helpers_ok ? 1 : 0, main_words,
+                           helper_words_sum, expected_words, main_scale_entries, helper_scales_sum);
+            }
+            written_words = main_words + helper_words_sum;
+            g_p2_pack_parallel_jobs++;
+            g_p2_pack_parallel_bytes += (uint64_t) direct_payload_bytes;
+            g_p2_pack_main_us += main_pack_us;
+            g_p2_pack_helper_service_us += helper_service_sum;
+            g_p2_pack_caller_wait_us += caller_wait_sum;
+            g_pack_detail[PACK_MAIN] += main_pack_us;
+            g_pack_detail[PACK_WAIT] += caller_wait_sum;
+            g_pack_detail[PACK_HELPER] += helper_service_sum;
+            g_pack_detail[PACK_PARALLEL_JOBS]++;
+            g_p2_pack_fused_jobs++;
+            g_p2_pack_fused_scale_entries += (long long) (main_scale_entries + helper_scales_sum);
+            g_p2_first_tile_4way_jobs++;
+        } else if (use_parallel_pack) {
             const long long dispatch0         = now_us();
             const size_t    main_pair_end     = pair_count / 2U;
             const size_t    helper_words      = (pair_count - main_pair_end) * words_per_pair;
@@ -5929,6 +6072,57 @@ static bool fpga_validate_tensors(const struct ggml_tensor * src0,
     return true;
 }
 
+#if defined(__aarch64__)
+// Init-only probe of the Device-mapped WEIGHT staging slot 0. Runs before any DMA job or helper
+// exists; every job rewrites its full payload before the slot is read by ZDMA.
+// kind: 0 stp x, 1 stp q, 2 st1 x4, 3 ldp x, 4 ldp q, 5 ld1 x4. Returns the best of 4 reps in GB/s.
+static double fpga_mem_probe_gbps(volatile uint8_t * region, size_t bytes, int kind) {
+    alignas(64) static const uint8_t src[64] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    long long best_us = LLONG_MAX;
+    for (int rep = 0; rep < 4; ++rep) {
+        const long long t0 = monotonic_now_us();
+        for (size_t off = 0; off < bytes; off += 64U) {
+            volatile uint8_t * p = region + off;
+            switch (kind) {
+                case 0:
+                    __asm__ __volatile__("ldp x9, x10, [%1]\n\t"
+                                         "stp x9, x10, [%0]\n\tstp x9, x10, [%0, #16]\n\t"
+                                         "stp x9, x10, [%0, #32]\n\tstp x9, x10, [%0, #48]"
+                                         : : "r"(p), "r"(src) : "x9", "x10", "memory");
+                    break;
+                case 1:
+                    __asm__ __volatile__("ldp q16, q17, [%1]\n\t"
+                                         "stp q16, q17, [%0]\n\tstp q16, q17, [%0, #32]"
+                                         : : "r"(p), "r"(src) : "v16", "v17", "memory");
+                    break;
+                case 2:
+                    __asm__ __volatile__("ld1 {v16.2d, v17.2d, v18.2d, v19.2d}, [%1]\n\t"
+                                         "st1 {v16.2d, v17.2d, v18.2d, v19.2d}, [%0]"
+                                         : : "r"(p), "r"(src) : "v16", "v17", "v18", "v19", "memory");
+                    break;
+                case 3:
+                    __asm__ __volatile__("ldp x9, x10, [%0]\n\tldp x9, x10, [%0, #16]\n\t"
+                                         "ldp x9, x10, [%0, #32]\n\tldp x9, x10, [%0, #48]"
+                                         : : "r"(p) : "x9", "x10", "memory");
+                    break;
+                case 4:
+                    __asm__ __volatile__("ldp q16, q17, [%0]\n\tldp q16, q17, [%0, #32]"
+                                         : : "r"(p) : "v16", "v17", "memory");
+                    break;
+                default:
+                    __asm__ __volatile__("ld1 {v16.2d, v17.2d, v18.2d, v19.2d}, [%0]"
+                                         : : "r"(p) : "v16", "v17", "v18", "v19", "memory");
+                    break;
+            }
+        }
+        mmio_fence();
+        const long long us = monotonic_now_us() - t0;
+        if (us > 0 && us < best_us) best_us = us;
+    }
+    return best_us == LLONG_MAX ? 0.0 : (double) bytes / (double) best_us / 1000.0;
+}
+#endif
+
 int fpga_init(void) {
     pthread_mutex_lock(&g_mutex);
     const bool dma_mapped = dma_is_mapped();
@@ -6072,6 +6266,22 @@ int fpga_init(void) {
         fpga_fatal("ZDMA init failed; refusing CPU fallback");
     }
     fpga_p2_init_breadcrumb("phase=zdma_init pass");
+#if defined(__aarch64__)
+    {
+        const size_t probe_bytes = P2_PIPELINE_WEIGHT_SLOT_BYTES;
+        volatile uint8_t * probe = reinterpret_cast<volatile uint8_t *>(ddr_ptr(WEIGHT_BASE, probe_bytes));
+        const double st16 = fpga_mem_probe_gbps(probe, probe_bytes, 0);
+        const double st32 = fpga_mem_probe_gbps(probe, probe_bytes, 1);
+        const double st64 = fpga_mem_probe_gbps(probe, probe_bytes, 2);
+        const double ld16 = fpga_mem_probe_gbps(probe, probe_bytes, 3);
+        const double ld32 = fpga_mem_probe_gbps(probe, probe_bytes, 4);
+        const double ld64 = fpga_mem_probe_gbps(probe, probe_bytes, 5);
+        fpga_log_line(true, "HOST_MEM_PROBE", true,
+            "region=weight_slot0 bytes=%zu reps=4 st16_gbps=%.3f st32_gbps=%.3f st64_gbps=%.3f "
+            "ld16_gbps=%.3f ld32_gbps=%.3f ld64_gbps=%.3f",
+            probe_bytes, st16, st32, st64, ld16, ld32, ld64);
+    }
+#endif
 
     g_fpga_start_us                  = now_us();
     g_cleanup_done                   = false;
@@ -6426,6 +6636,18 @@ void fpga_cleanup(void) {
         g_p2_weight_prefetch_skip_geometry, g_p2_weight_prefetch_restarts,
         g_p2_weight_prefetch_hook_reads, g_p2_weight_prefetch_late_reads,
         g_p2_weight_prefetch_partial_reads);
+    fpga_log_line(true, "VOCAB_TAIL", true, "decode_tokens=%lld total_us=%lld avg_us=%lld", g_vocab_tail_tokens,
+                  g_vocab_tail_us, g_vocab_tail_tokens > 0 ? g_vocab_tail_us / g_vocab_tail_tokens : 0LL);
+    long long helper_spin_takes = 0, helper_sleep_takes = 0;
+    for (int i = 0; i < 3; ++i) {
+        helper_spin_takes  += g_p2_pack_workers[i].spin_takes.load(std::memory_order_relaxed);
+        helper_sleep_takes += g_p2_pack_workers[i].sleep_takes.load(std::memory_order_relaxed);
+    }
+    fpga_log_line(true, "P2_HANDSHAKE", true,
+        "helper_spin_us=%lld main_spin_us=%lld helper_spin_takes=%lld helper_sleep_takes=%lld "
+        "main_spin_hits=%lld main_sleeps=%lld first_tile_4way_jobs=%lld",
+        P2_HELPER_SPIN_US, P2_FINALIZE_SPIN_US, helper_spin_takes, helper_sleep_takes, g_p2_wait_spin_hits,
+        g_p2_wait_sleeps, g_p2_first_tile_4way_jobs);
     fpga_log_line(true, "P2_CYCLE_PHASES", true,
         "enabled=%d cycles=%lld pre_us=%lld drain_us=%lld release_us=%lld act_us=%lld submit_us=%lld admit_us=%lld prefetch_us=%lld tail_us=%lld store_us=%lld total_us=%lld",
         g_p2_cycle_phases_enabled ? 1 : 0, g_p2_cycle_count,
@@ -6558,6 +6780,16 @@ extern "C" void fpga_advance_sequence_position(int n_tokens) {
     if (g_token_timing.active && g_token_timing.graph_seq == previous_graph_seq) {
         fpga_token_timing_emit(previous_graph_seq + n_tokens, n_tokens, "sequence_advance", monotonic_now_us());
     }
+    pthread_mutex_lock(&g_mutex);
+    if (n_tokens == 1 && g_vocab_tail_start_us > 0) {
+        const long long end_us = monotonic_now_us();
+        if (end_us >= g_vocab_tail_start_us) {
+            g_vocab_tail_us += end_us - g_vocab_tail_start_us;
+            g_vocab_tail_tokens++;
+        }
+    }
+    g_vocab_tail_start_us = 0;
+    pthread_mutex_unlock(&g_mutex);
     g_current_seq_pos += n_tokens;
 }
 
@@ -6614,6 +6846,7 @@ extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,
             }
             pthread_mutex_lock(&g_mutex);
             g_vocab_projection_bypass_count++;
+            g_vocab_tail_start_us = monotonic_now_us();
             if (g_vocab_projection_bypass_count == 1) {
                 LOGI(
                     "Vocab projection do CPU xử lý | tensor = %s | Kích thước = K%lld_N%lld_M%lld | Ngưỡng N = %lld",
