@@ -5292,23 +5292,61 @@ static bool fpga_p2_result_read_check(const fpga_tile_job_t & job,
     return true;
 }
 
+// Unpacks one 16-byte SPU_OUT row: row id in bits [15:0], signed Q16 value in bits [79:16].
+static inline int64_t fpga_p2_result_decode_row(uint64_t low, uint64_t high, uint16_t * row_id) {
+    *row_id = (uint16_t) low;
+    const uint64_t bits = (low >> 16U) | (high << 48U);
+    int64_t q16;
+    memcpy(&q16, &bits, sizeof(q16));
+    return q16;
+}
+
+static inline bool fpga_p2_result_accumulate_row(const fpga_tile_job_t & job, float * accum_col, int row,
+                                                 uint16_t row_id, int64_t q16) {
+    if (row_id != (uint16_t) row) {
+        LOGE("SPU_OUT row mismatch job=%u tile=%u bank=%d row=%d got_row=%u q16=%lld", job.job_id, job.tile_id,
+             job.bank, row, (unsigned) row_id, (long long) q16);
+        return false;
+    }
+    accum_col[(size_t) row] += (float) q16 * (1.0f / 65536.0f);
+    return true;
+}
+
 // Reads rows [row_begin, row_end) of SPU_OUT and accumulates them into accum.
 // Rows are always consumed in ascending order, each exactly once per job.
 static bool fpga_p2_result_read_rows(fpga_tile_job_t & job, std::vector<float> & accum, int row_begin, int row_end) {
     float *         accum_col = &accum[(size_t) (job.col * job.rows)];
     const volatile uint32_t * result_src = reinterpret_cast<const volatile uint32_t *>(
         ddr_ptr(SPU_OUT_BASE, (size_t) job.rows * 16U));
+    int row = row_begin;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const bool wide_result = (reinterpret_cast<uintptr_t>(result_src) & 7U) == 0U;
+    const volatile uint64_t * wide_src = reinterpret_cast<const volatile uint64_t *>(result_src);
+#if defined(__aarch64__)
+    // Two rows per Device access; fpga_p2_result_read_check and fpga_init guarantee 16-byte alignment.
+    if (wide_result && k_fpga_pair_mem_ops) {
+        for (; row + 2 <= row_end; row += 2) {
+            alignas(16) uint64_t buf[4];
+            __asm__ __volatile__("ldp q16, q17, [%1]\n\t"
+                                 "stp q16, q17, [%0]"
+                                 : : "r"(buf), "r"(wide_src + (size_t) row * 2U) : "v16", "v17", "memory");
+            uint16_t row_id;
+            int64_t  q16 = fpga_p2_result_decode_row(buf[0], buf[1], &row_id);
+            if (!fpga_p2_result_accumulate_row(job, accum_col, row, row_id, q16)) return false;
+            q16 = fpga_p2_result_decode_row(buf[2], buf[3], &row_id);
+            if (!fpga_p2_result_accumulate_row(job, accum_col, row + 1, row_id, q16)) return false;
+        }
+    }
+#endif
 #else
     (void) result_src;
 #endif
-    for (int row = row_begin; row < row_end; ++row) {
+    for (; row < row_end; ++row) {
         uint16_t row_id = 0xffffU;
         int64_t q16;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         if (wide_result) {
-            const volatile uint64_t * wide = reinterpret_cast<const volatile uint64_t *>(result_src) + (size_t) row * 2U;
+            const volatile uint64_t * wide = wide_src + (size_t) row * 2U;
             uint64_t low, high;
 #if defined(__aarch64__)
             __asm__ __volatile__("ldp %0, %1, [%2]" : "=&r"(low), "=&r"(high) : "r"(wide) : "memory");
@@ -5316,20 +5354,13 @@ static bool fpga_p2_result_read_rows(fpga_tile_job_t & job, std::vector<float> &
             low = wide[0];
             high = wide[1];
 #endif
-            row_id = (uint16_t) low;
-            const uint64_t bits = (low >> 16U) | (high << 48U);
-            memcpy(&q16, &bits, sizeof(q16));
+            q16 = fpga_p2_result_decode_row(low, high, &row_id);
         } else
 #endif
         {
             q16 = ddr_read_spu_q16_row(SPU_OUT_BASE + (uint32_t) row * 16U, &row_id);
         }
-        if (row_id != (uint16_t) row) {
-            LOGE("SPU_OUT row mismatch job=%u tile=%u bank=%d row=%d got_row=%u q16=%lld", job.job_id, job.tile_id,
-                 job.bank, row, (unsigned) row_id, (long long) q16);
-            return false;
-        }
-        accum_col[(size_t) row] += (float) q16 * (1.0f / 65536.0f);
+        if (!fpga_p2_result_accumulate_row(job, accum_col, row, row_id, q16)) return false;
     }
     return true;
 }
@@ -6627,7 +6658,7 @@ void fpga_cleanup(void) {
         g_p2_pack_offload_helper_us[0], g_p2_pack_offload_helper_us[1],
         (unsigned long long) g_p2_pack_offload_helper_bytes[0], (unsigned long long) g_p2_pack_offload_helper_bytes[1],
         g_p2_pack_offload_finalize_wait_us, k_fpga_pair_mem_ops ? "stp128" : "u64",
-        k_fpga_pair_mem_ops ? "ldp" : "ldr64x2", g_p2_pack_offload_helper_us[2],
+        k_fpga_pair_mem_ops ? "ldpq" : "ldr64x2", g_p2_pack_offload_helper_us[2],
         (unsigned long long) g_p2_pack_offload_helper_bytes[2]);
     fpga_log_line(true, "P2_WEIGHT_PREFETCH", true,
         "jobs=%lld consumed=%lld bytes=%llu dma_us=%lld skip_geometry=%lld restarts=%lld hook_reads=%lld late_reads=%lld partial_reads=%lld",
