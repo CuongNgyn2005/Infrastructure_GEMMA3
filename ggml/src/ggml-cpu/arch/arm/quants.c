@@ -880,6 +880,23 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#ifdef GGML_CPU_EXP_SCALAR_Q8
+__attribute__((noinline, optimize("no-tree-vectorize")))
+static void ggml_vec_dot_q8_0_q8_0_exp_scalar(int n, float * GGML_RESTRICT s,
+        const block_q8_0 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y) {
+    const int nb = n / QK8_0;
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        int sumi = 0;
+        for (int j = 0; j < QK8_0; ++j) {
+            sumi += x[ib].qs[j] * y[ib].qs[j];
+        }
+        sumf += sumi * (GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
+    }
+    *s = sumf;
+}
+#endif
+
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -957,6 +974,15 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
         return;
     }
+#endif
+#ifdef GGML_CPU_EXP_SCALAR_Q8
+    static int exp_logged = 0;
+    if (!__atomic_load_n(&exp_logged, __ATOMIC_RELAXED) &&
+        !__atomic_exchange_n(&exp_logged, 1, __ATOMIC_RELAXED)) {
+        fprintf(stderr, "[EXP] q8_0 vec_dot = scalar\n");
+    }
+    ggml_vec_dot_q8_0_q8_0_exp_scalar(n, s, x, y);
+    return;
 #endif
 
     int ib = 0;

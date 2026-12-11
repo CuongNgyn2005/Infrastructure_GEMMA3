@@ -1,6 +1,7 @@
 include(CheckCXXCompilerFlag)
 include("../cmake/common.cmake")
 option(USE_FPGA "Enable FPGA acceleration via /dev/mem" OFF)
+option(GGML_CPU_EXP_SCALAR_Q8 "Experiment: scalar Q8_0 vec_dot, no NEON" OFF)
 add_compile_definitions(GGML_SCHED_MAX_COPIES=${GGML_SCHED_MAX_COPIES})
 
 # enable libstdc++ assertions for debug builds
@@ -416,6 +417,13 @@ if (BUILD_SHARED_LIBS)
         target_compile_definitions(${target} PRIVATE GGML_BUILD)
         target_compile_definitions(${target} PUBLIC  GGML_SHARED)
     endforeach()
+endif()
+
+if (GGML_CPU_EXP_SCALAR_Q8)
+    if (USE_FPGA)
+        message(FATAL_ERROR "GGML_CPU_EXP_SCALAR_Q8 requires USE_FPGA=OFF")
+    endif()
+    target_compile_definitions(ggml-cpu PRIVATE GGML_CPU_EXP_SCALAR_Q8)
 endif()
 
 if (USE_FPGA)
