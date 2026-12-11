@@ -880,6 +880,93 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#ifdef GGML_CPU_EXP_XFER
+#define EXP_XFER_SMALL (16u * 1024u)
+#define EXP_XFER_RING  (8u * 1024u * 1024u)
+#define EXP_XFER_LINE  64u
+
+typedef struct {
+    uint8_t * base;
+    size_t    size;
+    size_t    off;
+} exp_xfer_ring;
+
+static _Thread_local exp_xfer_ring exp_ring_q;
+static _Thread_local exp_xfer_ring exp_ring_d;
+static _Thread_local exp_xfer_ring exp_ring_b;
+
+static int exp_xfer_mode_get(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m >= 0) {
+        return m;
+    }
+    const char * e = getenv("GGML_EXP_XFER");
+    m = e ? atoi(e) : 0;
+    if (m < 0 || m > 3) {
+        GGML_ABORT("GGML_EXP_XFER must be 0, 1, 2 or 3");
+    }
+    if (__atomic_exchange_n(&mode, m, __ATOMIC_RELAXED) < 0) {
+        fprintf(stderr, "[EXP] xfer mode=%d\n", m);
+    }
+    return m;
+}
+
+static uint8_t * exp_xfer_take(exp_xfer_ring * r, size_t need, size_t size) {
+    if (r->base == NULL) {
+        r->base = aligned_alloc(EXP_XFER_LINE, size);
+        GGML_ASSERT(r->base != NULL);
+        r->size = size;
+        r->off  = 0;
+    }
+    need = (need + EXP_XFER_LINE - 1) & ~(size_t)(EXP_XFER_LINE - 1);
+    GGML_ASSERT(need <= r->size);
+    if (r->off + need > r->size) {
+        r->off = 0;
+    }
+    uint8_t * p = r->base + r->off;
+    r->off += need;
+    return p;
+}
+
+static void exp_xfer_flush(const void * p, size_t n) {
+    uintptr_t a = (uintptr_t) p & ~(uintptr_t) (EXP_XFER_LINE - 1);
+    const uintptr_t end = (uintptr_t) p + n;
+    for (; a < end; a += EXP_XFER_LINE) {
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+
+static const block_q8_0 * exp_xfer_stage(const block_q8_0 * x, int nb, int mode) {
+    const size_t ring = mode == 3 ? EXP_XFER_RING : EXP_XFER_SMALL;
+    const size_t row  = (size_t) nb * sizeof(block_q8_0);
+    block_q8_0 * b = (block_q8_0 *) exp_xfer_take(&exp_ring_b, row, ring);
+    if (mode == 1) {
+        memcpy(b, x, row);
+        return b;
+    }
+    int8_t    * q = (int8_t *)    exp_xfer_take(&exp_ring_q, (size_t) nb * QK8_0, ring);
+    ggml_half * d = (ggml_half *) exp_xfer_take(&exp_ring_d, (size_t) nb * sizeof(ggml_half), ring);
+    for (int i = 0; i < nb; ++i) {
+        memcpy(q + (size_t) i * QK8_0, x[i].qs, QK8_0);
+        d[i] = x[i].d;
+    }
+    if (mode == 3) {
+        exp_xfer_flush(q, (size_t) nb * QK8_0);
+        exp_xfer_flush(d, (size_t) nb * sizeof(ggml_half));
+    }
+    for (int i = 0; i < nb; ++i) {
+        b[i].d = d[i];
+        memcpy(b[i].qs, q + (size_t) i * QK8_0, QK8_0);
+    }
+    if (mode == 3) {
+        exp_xfer_flush(b, row);
+    }
+    return b;
+}
+#endif
+
 #ifdef GGML_CPU_EXP_SCALAR_Q8
 __attribute__((noinline, optimize("no-tree-vectorize")))
 static void ggml_vec_dot_q8_0_q8_0_exp_scalar(int n, float * GGML_RESTRICT s,
@@ -973,6 +1060,12 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         vst1_f32(s + bs, vget_high_f32(sumv2));
 
         return;
+    }
+#endif
+#ifdef GGML_CPU_EXP_XFER
+    const int exp_mode = exp_xfer_mode_get();
+    if (exp_mode != 0) {
+        x = exp_xfer_stage(x, nb, exp_mode);
     }
 #endif
 #ifdef GGML_CPU_EXP_SCALAR_Q8
