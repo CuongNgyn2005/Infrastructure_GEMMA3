@@ -882,7 +882,6 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 #ifdef GGML_CPU_EXP_XFER
 #define EXP_XFER_SMALL (16u * 1024u)
-#define EXP_XFER_RING  (8u * 1024u * 1024u)
 #define EXP_XFER_LINE  64u
 
 typedef struct {
@@ -929,17 +928,44 @@ static uint8_t * exp_xfer_take(exp_xfer_ring * r, size_t need, size_t size) {
     return p;
 }
 
-static void exp_xfer_flush(const void * p, size_t n) {
-    uintptr_t a = (uintptr_t) p & ~(uintptr_t) (EXP_XFER_LINE - 1);
-    const uintptr_t end = (uintptr_t) p + n;
-    for (; a < end; a += EXP_XFER_LINE) {
-        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+// mode 3: one byte per access, like a bus without bursts
+static inline void exp_xfer_move(void * dst, const void * src, size_t n, int mode) {
+    if (mode != 3) {
+        memcpy(dst, src, n);
+        return;
     }
-    __asm__ volatile("dsb ish" ::: "memory");
+    volatile uint8_t       * d = (volatile uint8_t *) dst;
+    const volatile uint8_t * s = (const volatile uint8_t *) src;
+    for (size_t i = 0; i < n; ++i) {
+        d[i] = s[i];
+    }
+}
+
+// GGML_EXP_XFER_MISS = weight rows per 1000 that miss the direct path and get staged
+static int exp_xfer_is_miss(void) {
+    static int rate = -1;
+    static _Thread_local int acc = 0;
+    int r = __atomic_load_n(&rate, __ATOMIC_RELAXED);
+    if (r < 0) {
+        const char * e = getenv("GGML_EXP_XFER_MISS");
+        r = e ? atoi(e) : 1000;
+        if (r < 0 || r > 1000) {
+            GGML_ABORT("GGML_EXP_XFER_MISS must be 0..1000");
+        }
+        if (__atomic_exchange_n(&rate, r, __ATOMIC_RELAXED) < 0) {
+            fprintf(stderr, "[EXP] xfer miss=%d/1000\n", r);
+        }
+    }
+    acc += r;
+    if (acc < 1000) {
+        return 0;
+    }
+    acc -= 1000;
+    return 1;
 }
 
 static const block_q8_0 * exp_xfer_stage(const block_q8_0 * x, int nb, int mode) {
-    const size_t ring = mode == 3 ? EXP_XFER_RING : EXP_XFER_SMALL;
+    const size_t ring = EXP_XFER_SMALL;
     const size_t row  = (size_t) nb * sizeof(block_q8_0);
     block_q8_0 * b = (block_q8_0 *) exp_xfer_take(&exp_ring_b, row, ring);
     if (mode == 1) {
@@ -949,19 +975,12 @@ static const block_q8_0 * exp_xfer_stage(const block_q8_0 * x, int nb, int mode)
     int8_t    * q = (int8_t *)    exp_xfer_take(&exp_ring_q, (size_t) nb * QK8_0, ring);
     ggml_half * d = (ggml_half *) exp_xfer_take(&exp_ring_d, (size_t) nb * sizeof(ggml_half), ring);
     for (int i = 0; i < nb; ++i) {
-        memcpy(q + (size_t) i * QK8_0, x[i].qs, QK8_0);
-        d[i] = x[i].d;
-    }
-    if (mode == 3) {
-        exp_xfer_flush(q, (size_t) nb * QK8_0);
-        exp_xfer_flush(d, (size_t) nb * sizeof(ggml_half));
+        exp_xfer_move(q + (size_t) i * QK8_0, x[i].qs, QK8_0, mode);
+        exp_xfer_move(&d[i], &x[i].d, sizeof(ggml_half), mode);
     }
     for (int i = 0; i < nb; ++i) {
-        b[i].d = d[i];
-        memcpy(b[i].qs, q + (size_t) i * QK8_0, QK8_0);
-    }
-    if (mode == 3) {
-        exp_xfer_flush(b, row);
+        exp_xfer_move(&b[i].d, &d[i], sizeof(ggml_half), mode);
+        exp_xfer_move(b[i].qs, q + (size_t) i * QK8_0, QK8_0, mode);
     }
     return b;
 }
@@ -1064,7 +1083,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 #ifdef GGML_CPU_EXP_XFER
     const int exp_mode = exp_xfer_mode_get();
-    if (exp_mode != 0) {
+    if (exp_mode != 0 && exp_xfer_is_miss()) {
         x = exp_xfer_stage(x, nb, exp_mode);
     }
 #endif
