@@ -3148,10 +3148,12 @@ static int packed_q8_group_blocks_for_rows(int rows, int remaining_blocks) {
     const int beat_limited_blocks = std::max(1, g_vpu_max_beats / VPU_BLOCK_BEATS);
     const int result_limited_blocks =
         std::max(1, (g_packed_q8_result_words * VPU_RESULT_PACK_LANES) / std::max(1, rows));
-    int blocks = std::min(g_packed_q8_max_blocks, beat_limited_blocks);
-    blocks     = std::min(blocks, result_limited_blocks);
-    blocks     = std::min(blocks, remaining_blocks);
-    return std::max(1, blocks);
+    const int max_blocks = std::max(1, std::min(std::min(g_packed_q8_max_blocks, beat_limited_blocks),
+                                                result_limited_blocks));
+    if (remaining_blocks <= max_blocks) return std::max(1, remaining_blocks);
+    // Next-tile WEIGHT prefetch needs equal group_beats, so split into equal K tiles, not full ones plus a tail.
+    const int tiles = (remaining_blocks - 1) / max_blocks + 1;
+    return (remaining_blocks - 1) / tiles + 1;
 }
 
 static bool fpga_p2_dma_pipeline_geometry(size_t   rows,
