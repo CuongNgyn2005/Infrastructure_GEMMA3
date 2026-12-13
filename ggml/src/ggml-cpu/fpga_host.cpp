@@ -176,7 +176,7 @@ static_assert((uint64_t) WEIGHT_CACHE_BASE < (uint64_t) DDR_REGION_SIZE,
 // Fixed, non-evicting directory of sealed tiles; never msync()s.
 // A 2 GiB window froze the KR260 (3b8304d): keep the 704 MiB ceiling.
 static constexpr long long P2_WEIGHT_RESIDENCY_MAX_MB     = 704;
-static constexpr long long P2_WEIGHT_RESIDENCY_DEFAULT_MB = 32;
+static constexpr long long P2_WEIGHT_RESIDENCY_DEFAULT_MB = 704;
 static constexpr long long P2_WEIGHT_RESIDENCY_MIN_MB     = 32;
 static constexpr long long P2_WEIGHT_RESIDENCY_STEP_MB    = 16;
 // Pair-interleaved layout version; part of the seal so a row-major v1 tile is never reused.
