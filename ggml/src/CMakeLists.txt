@@ -421,6 +421,7 @@ endif()
 if (USE_FPGA)
     target_compile_definitions(ggml-cpu PRIVATE USE_FPGA)
     target_sources(ggml-cpu PRIVATE
+        ggml-cpu/fpga_bandwidth.cpp
         ggml-cpu/fpga_host.cpp
         ggml-cpu/fpga_log.cpp
         ggml-cpu/fpga_q8_layout.cpp

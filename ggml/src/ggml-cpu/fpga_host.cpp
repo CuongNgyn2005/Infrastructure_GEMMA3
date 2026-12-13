@@ -18,11 +18,13 @@
  * silent CPU fallback.
  *
  * Environment: FPGA_P2_RESIDENCY_MB, FPGA_P2_CYCLE_PHASES, FPGA_VPU_UIO,
- * FPGA_DDR_UIO, FPGA_DMA_UIO (FPGA_DMA_PROFILE is read by fpga_log.cpp).
+ * FPGA_DDR_UIO, FPGA_DMA_UIO (FPGA_DMA_PROFILE is read by fpga_log.cpp,
+ * FPGA_BW_REPORT by fpga_bandwidth.cpp).
  * Shared log output and token-report formatting live in fpga_log.cpp.
  */
 
 #include "fpga_host.h"
+#include "fpga_bandwidth.h"
 #include "fpga_log.h"
 #include "fpga_q8_layout.h"
 #include "fpga_q8_pack.h"
@@ -1133,6 +1135,7 @@ static void fpga_report_ignored_env() {
     static const char * const kept[] = {
         "FPGA_P2_RESIDENCY_MB", "FPGA_P2_CYCLE_PHASES", "FPGA_VPU_UIO", "FPGA_DDR_UIO",
         "FPGA_DMA_UIO",         "FPGA_DMA_PROFILE",     "FPGA_TEARDOWN_TRACE",
+        "FPGA_BW_REPORT",
     };
     for (char ** entry = environ; entry && *entry; ++entry) {
         if (strncmp(*entry, "FPGA_", 5) != 0) {
@@ -6258,6 +6261,31 @@ static double fpga_mem_probe_gbps(volatile uint8_t * region, size_t bytes, int k
 }
 #endif
 
+// FPGA_BW_REPORT only: copies WEIGHT staging slot 0 to slot 1 to time ZDMA without the IP port.
+// Runs before any job; every job rewrites its full payload before a slot is read again.
+static void fpga_bandwidth_start(void) {
+    if (!fpga_bw_enabled()) {
+        return;
+    }
+    std::string apm_dev, apm_name;
+    size_t      apm_bytes = 0;
+    const bool  apm_found = find_uio_device_by_addr(0xFD0B0000ULL, "axi-pmon", &apm_dev, &apm_bytes, &apm_name);
+    fpga_bw_start(apm_found ? apm_dev.c_str() : nullptr, apm_bytes);
+
+    static constexpr int REPS  = 64;
+    const size_t         bytes = std::min<size_t>(g_zdma_max_transfer_bytes, P2_PIPELINE_WEIGHT_SLOT_BYTES);
+    const uint64_t       src   = DDR_BASE_PHYS + WEIGHT_BASE;
+    const uint64_t       dst   = src + P2_PIPELINE_WEIGHT_SLOT_BYTES;
+    const long long      t0    = monotonic_now_us();
+    for (int rep = 0; rep < REPS; ++rep) {
+        if (!fpga_dma_copy_one(src, dst, bytes, "BW_PROBE")) {
+            fpga_fatal("bandwidth probe: ZDMA DDR-to-DDR copy failed");
+        }
+    }
+    const long long us = monotonic_now_us() - t0;
+    fpga_bw_set_dma_probe(us > 0 ? (double) bytes * REPS / (double) us / 1000.0 : 0.0);
+}
+
 int fpga_init(void) {
     pthread_mutex_lock(&g_mutex);
     const bool dma_mapped = dma_is_mapped();
@@ -6608,6 +6636,7 @@ int fpga_init(void) {
         fpga_fatal("P2 pair-interleaved padded WEIGHT host self-test failed; refusing all launches");
     }
     fpga_dma_profile_log_config();
+    fpga_bandwidth_start();
     // The first bounded P2 tile owns all VPU-to-SPU data-plane traffic.
     fpga_p2_init_breadcrumb("phase=data_plane_selftests skipped reason=p2_passive_init");
 
@@ -6880,6 +6909,7 @@ void fpga_cleanup(void) {
         (unsigned long long) p2_residency_allocated_bytes, (unsigned long long) p2_residency_remaining_bytes,
         (unsigned long long) g_p2_residency_direct_weight_pack_bytes,
         (double) g_p2_residency_direct_weight_pack_us / 1000.0, p2_direct_weight_pack_gb_s);
+    fpga_bw_finish();
     fflush(fpga_log_fp());
     pthread_mutex_unlock(&g_mutex);
 }
@@ -7157,6 +7187,16 @@ static bool fpga_token_timing_emit(int next_graph_seq,
             g_token_timing.last_ip_output_ready_mono_us - g_token_timing.first_ip_launch_mono_us :
             0;
     const bool decode_token = ubatch_tokens == 1 && g_token_timing.first_m == 1;
+    if (fpga_bw_enabled()) {
+        static_assert(std::tuple_size<decltype(g_zdma_split)>::value == FPGA_BW_DMA_TYPES, "ZDMA type count changed");
+        fpga_bw_dma_t dma[FPGA_BW_DMA_TYPES];
+        for (size_t i = 0; i < FPGA_BW_DMA_TYPES; ++i) {
+            dma[i].desc    = g_zdma_split[i].desc;
+            dma[i].bytes   = g_zdma_split[i].bytes;
+            dma[i].busy_us = g_zdma_split[i].wait_us;
+        }
+        fpga_bw_token_end(decode_token, token_wall_us, dma);
+    }
     const char * scope = decode_token ? "decode_token" : (ubatch_tokens > 0 ? "prefill_or_ubatch" : "incomplete");
     fpga_dma_profile_graph_end(scope, decode_token, true);
     fpga_log_graph_header(g_token_timing.graph_seq, scope);
@@ -7349,6 +7389,7 @@ static void fpga_token_timing_begin(int graph_seq, int64_t m) {
         g_token_timing.first_m             = m;
         g_token_timing.start_mono_us       = now;
         g_token_timing.last_update_mono_us = now;
+        fpga_bw_token_begin(m == 1);
     }
 }
 

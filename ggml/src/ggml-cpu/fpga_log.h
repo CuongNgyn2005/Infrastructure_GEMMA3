@@ -3,6 +3,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstddef>
+#include <string>
+#include <vector>
 
 // Opt-in DMA measurements. Called only on the serialized host submission path;
 // helpers never update this state. Disabled hooks do not read a clock or log.
@@ -36,6 +38,8 @@ void fpga_dma_profile_finalize_end(long long residual_us, long long helper_wait_
 // remain in fpga_host.cpp and pass only formatted records through this API.
 FILE * fpga_log_fp();
 void fpga_log_section(const char * title);
+// The first row is the header; the first column is left-aligned, the others right-aligned.
+void fpga_log_table(const std::vector<std::vector<std::string>> & rows);
 void fpga_log_graph_header(int graph_seq, const char * scope);
 void   fpga_log_set_flush_every(int flush_every);
 void   fpga_log_finish_line(FILE * fp, bool force_flush);

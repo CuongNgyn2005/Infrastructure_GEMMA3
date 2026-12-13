@@ -109,6 +109,11 @@ void fpga_log_section(const char * title) {
     if (fp == stderr) return;
     fprintf(fp, "\n%s\n%s\n%s\n", LOG_BORDER, title ? title : "", LOG_BORDER);
 }
+void fpga_log_table(const std::vector<std::vector<std::string>> & rows) {
+    FILE * fp = fpga_log_fp();
+    if (fp == stderr) return;
+    log_table(fp, rows);
+}
 void fpga_log_graph_header(int graph_seq, const char * scope) {
     char title[160];
     if (scope && !std::strcmp(scope, "decode_token")) snprintf(title, sizeof(title), "Graph = %d", graph_seq);
