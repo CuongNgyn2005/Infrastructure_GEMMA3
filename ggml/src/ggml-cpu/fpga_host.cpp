@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -400,18 +401,15 @@ typedef struct {
     size_t                    allocation_bytes;
     uint32_t                  qs_off;
     uint32_t                  scale_off;
-    uint32_t                  crc32;
     uint32_t                  seal;
     uint64_t                  epoch;
     uint32_t                  stream_protocol;
     uint32_t                  bitstream_id;
     uint32_t                  p2_abi;
     uint64_t                  key_hash;
-    std::vector<uint16_t>     scale_bits;
     size_t                    scale_count;
-    uint32_t                  scale_crc32;
     uint32_t                  metadata_seal;
-    uint64_t                  metadata_validated_epoch;  // set after DDR readback, CRC and seal
+    uint64_t                  metadata_validated_epoch;  // set after DDR readback and seal
 } fpga_p2_resident_tile_t;
 
 typedef struct {
@@ -536,6 +534,7 @@ static size_t                                 g_ddr_requested_map_size = DDR_REQ
 static std::string                            g_dma_map_source;
 static std::string                            g_vpu_map_source;
 static std::string                            g_ddr_map_source;
+static int                                    g_ddr_lock_fd = -1;
 static fpga_mapping_kind                      g_ddr_mapping_kind = fpga_mapping_kind::UNKNOWN;
 static pthread_mutex_t                        g_mutex            = PTHREAD_MUTEX_INITIALIZER;
 
@@ -589,6 +588,13 @@ static std::array<uint32_t, P2_WEIGHT_RESIDENCY_INDEX_BUCKETS> g_p2_residency_in
 static size_t            g_p2_resident_tile_count                     = 0;
 static size_t            g_p2_residency_next_slot                     = 0;
 static uint32_t          g_p2_residency_next_off                      = WEIGHT_CACHE_BASE;
+// Tensors whose tiles were already offered to the residency builder in this epoch.
+static std::vector<const struct ggml_tensor *> g_p2_residency_scanned = {};
+static bool              g_p2_residency_build_stopped                 = false;  // set by a readback mismatch
+static uint32_t          g_p2_residency_marked_end                    = WEIGHT_CACHE_BASE;
+// Normal-RAM build buffers: one full tile (256 rows x 64 blocks), reused for every build.
+alignas(64) static uint8_t g_p2_residency_build_weight[P2_PIPELINE_WEIGHT_SLOT_BYTES];
+alignas(64) static uint8_t g_p2_residency_build_scale[P3_BANK_BYTES];
 static long long         g_p2_residency_graph_builds_start            = 0;
 static long long         g_p2_residency_graph_build_us_start          = 0;
 static long long         g_p2_residency_decode_builds                 = 0;
@@ -981,21 +987,14 @@ static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t & loo
 
 static inline uint32_t vpu_rd32(uint32_t off);
 
-static bool fpga_p2_residency_contains(const struct ggml_tensor * src0,
-                                       int64_t                    row0,
-                                       int                        rows,
-                                       int64_t                    k_block0,
-                                       int                        group_blocks,
-                                       int                        group_beats,
-                                       size_t                     weight_bytes);
+static uint32_t fpga_p2_residency_lookup(const struct ggml_tensor * src0,
+                                         int64_t                    row0,
+                                         int                        rows,
+                                         int64_t                    k_block0,
+                                         int                        group_blocks,
+                                         int                        group_beats);
 
-static uint32_t fpga_p2_residency_select_or_build(const struct ggml_tensor * src0,
-                                                   const void *               weight_data_base,
-                                                   int64_t                    row0,
-                                                   int                        rows,
-                                                   int64_t                    k_block0,
-                                                   int                        group_blocks,
-                                                   int                        group_beats);
+static bool fpga_p2_residency_job_still_valid(const fpga_tile_job_t & job);
 
 static bool fpga_p2_residency_identity_matches(const fpga_p2_resident_tile_t & tile,
                                                const struct ggml_tensor *      src0,
@@ -1076,31 +1075,6 @@ static size_t align_up_size(size_t value, size_t alignment) {
 
 static bool range_fits(uint32_t off, size_t bytes, uint32_t begin, uint32_t end) {
     return bytes > 0 && off >= begin && off < end && bytes <= (size_t) (end - off);
-}
-
-static const uint32_t * fpga_crc32_table() {
-    // Lazy init is safe: callers hold g_mutex.
-    static uint32_t table[256];
-    static bool     initialized = false;
-    if (!initialized) {
-        for (uint32_t byte = 0; byte < 256U; ++byte) {
-            uint32_t value = byte;
-            for (int bit = 0; bit < 8; ++bit) {
-                value = (value >> 1) ^ ((value & 1U) ? 0xEDB88320U : 0U);
-            }
-            table[byte] = value;
-        }
-        initialized = true;
-    }
-    return table;
-}
-
-static uint32_t fpga_crc32_update(uint32_t crc, const uint8_t * data, size_t bytes) {
-    const uint32_t * table = fpga_crc32_table();
-    for (size_t i = 0; i < bytes; ++i) {
-        crc = table[(crc ^ (uint32_t) data[i]) & 0xFFU] ^ (crc >> 8);
-    }
-    return crc;
 }
 
 static const char * tensor_name_or_unknown(const struct ggml_tensor * tensor) {
@@ -1267,18 +1241,6 @@ static inline void ddr_store_i8x16_words(volatile uint32_t * dst, const int8_t *
     for (int w = 0; w < 4; ++w) {
         dst[w] = ddr_pack_i8x4_le(lanes + 4 * w);
     }
-}
-
-static void ddr_zero_range32(uint32_t off, size_t bytes) {
-    if ((off & 0x3U) != 0 || (bytes & 0x3U) != 0) {
-        fpga_fatal("DDR zero requires 32-bit alignment off=0x%08x bytes=%zu", off, bytes);
-    }
-    volatile uint32_t * dst   = (volatile uint32_t *) ddr_ptr(off, bytes);
-    const size_t        words = bytes / sizeof(uint32_t);
-    for (size_t i = 0; i < words; ++i) {
-        dst[i] = 0U;
-    }
-    mmio_fence();
 }
 
 static void ddr_write_i8x16(uint32_t off, const int8_t * lanes) {
@@ -1578,7 +1540,74 @@ static bool map_uio_region(const char *        uio_name,
     return true;
 }
 
+// True when a /proc/<pid>/maps line maps the ddr_high device, or /dev/mem inside the reserved DDR range.
+static bool fpga_ddr_maps_line_conflicts(const char * line, const std::string & ddr_dev) {
+    unsigned long long begin = 0ULL, end = 0ULL, offset = 0ULL;
+    char               path[256] = {};
+    if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %255s", &begin, &end, &offset, path) != 4 || end <= begin) {
+        return false;
+    }
+    if (ddr_dev == path) {
+        return true;
+    }
+    return strcmp(path, "/dev/mem") == 0 && offset < DDR_END_EXCLUSIVE && DDR_BASE_PHYS < offset + (end - begin);
+}
+
+// Must run before any UIO mapping or register access. The kernel drops the lock when the process ends.
+static void fpga_ddr_claim_exclusive(void) {
+    std::string dev_path;
+    std::string name;
+    size_t      uio_size = 0;
+    if (!find_uio_device_by_addr(DDR_BASE_PHYS, "ddr_high", &dev_path, &uio_size, &name)) {
+        fpga_fatal("UIO ddr_high at 0x%llx not found; nothing was mapped", (unsigned long long) DDR_BASE_PHYS);
+    }
+    g_ddr_lock_fd = open(dev_path.c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
+    if (g_ddr_lock_fd < 0) {
+        fpga_fatal("cannot open %s for the DDR lock errno=%d (%s)", dev_path.c_str(), errno, strerror(errno));
+    }
+    if (flock(g_ddr_lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        fpga_fatal("%s is locked by another FPGA host process (errno=%d %s); nothing was mapped or written",
+                   dev_path.c_str(), errno, strerror(errno));
+    }
+
+    // Hosts built before this lock, and other tools, are only visible through their mappings.
+    DIR * dir = opendir("/proc");
+    if (!dir) {
+        fpga_fatal("cannot open /proc to check users of %s errno=%d", dev_path.c_str(), errno);
+    }
+    int             unreadable = 0;
+    struct dirent * ent        = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        char *     end_ptr = nullptr;
+        const long pid     = strtol(ent->d_name, &end_ptr, 10);
+        if (pid <= 0 || *end_ptr != '\0' || pid == (long) getpid()) {
+            continue;
+        }
+        const std::string proc = std::string("/proc/") + ent->d_name;
+        FILE *            fp   = fopen((proc + "/maps").c_str(), "r");
+        if (!fp) {
+            unreadable += errno == EACCES || errno == EPERM ? 1 : 0;
+            continue;
+        }
+        char line[1024] = {};
+        while (fgets(line, sizeof(line), fp)) {
+            if (fpga_ddr_maps_line_conflicts(line, dev_path)) {
+                std::string comm = "?";
+                (void) read_text_file(proc + "/comm", &comm);
+                fpga_fatal("reserved DDR is already mapped by pid=%ld (%s); nothing was mapped or written", pid,
+                           comm.c_str());
+            }
+        }
+        unreadable += ferror(fp) ? 1 : 0;
+        fclose(fp);
+    }
+    closedir(dir);
+    fpga_log_line(true, "DDR_LOCK", true, "device=%s state=exclusive other_users=0 unreadable_processes=%d",
+                  dev_path.c_str(), unreadable);
+}
+
 static bool map_registers_dma_ddr(void) {
+    fpga_ddr_claim_exclusive();
     fpga_p2_init_breadcrumb("phase=mapping_zdma begin policy=uio_required");
     if (!map_uio_region("dma-controller", "FPGA_DMA_UIO", DMA_BASE_PHYS, sizeof(dma_ctrl), sizeof(dma_ctrl), "ZDMA",
                         0, &g_dma_map_base, &g_dma_map_size, nullptr, &g_dma_map_source, nullptr)) {
@@ -2852,21 +2881,6 @@ static bool fpga_p3_checked_scale_shape(int rows, int G, size_t * entries, size_
     return true;
 }
 
-// For odd row counts, zero the padded companion row (physical_row == rows).
-static void fpga_weight_layout_zero_padded_companion(uint32_t base, int rows, int group_beats) {
-    if ((rows & 1) == 0) {
-        return;
-    }
-    for (int beat = 0; beat < group_beats; ++beat) {
-        uint32_t off = 0;
-        if (!fpga_weight_layout_word_offset(base, rows, group_beats, rows, beat, &off)) {
-            fpga_fatal("P2 padded WEIGHT companion offset overflow base=0x%08x rows=%d group_beats=%d beat=%d",
-                       base, rows, group_beats, beat);
-        }
-        ddr_zero_range32(off, 16U);
-    }
-}
-
 static const block_q8_0_t * weight_block_from_base(const struct ggml_tensor * src0,
                                                    const void *               data_base,
                                                    int64_t                    row,
@@ -3334,8 +3348,9 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
         ++g_p2_pack_dma_pipeline_rejected_jobs;
         return false;
     }
-    if (fpga_p2_residency_contains(src0, row0, rows, k_block0, group_blocks, group_blocks * VPU_BLOCK_BEATS,
-                                   weight_bytes)) {
+    const uint32_t resident_slot = fpga_p2_residency_lookup(src0, row0, rows, k_block0, group_blocks, group_beats);
+    if (resident_slot == P2_WEIGHT_RESIDENCY_INVALID_SLOT ||
+        (resident_slot != P2_WEIGHT_RESIDENCY_NO_SLOT && !g_p3_matmul_active)) {
         ++g_p2_pack_dma_pipeline_rejected_jobs;
         return false;
     }
@@ -3399,6 +3414,21 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & lookah
         !ddr_range_fits(SPU_OUT_BASE, job.spu_result_bytes)) {
         ++g_p2_pack_dma_pipeline_rejected_jobs;
         return false;
+    }
+
+    if (resident_slot != P2_WEIGHT_RESIDENCY_NO_SLOT) {
+        // Packed WEIGHT and P3 SCALE already sit in the resident DDR range: no helper work.
+        const fpga_p2_resident_tile_t & resident = g_p2_resident_tiles[resident_slot];
+        job.weight_src_off     = resident.qs_off;
+        job.scale_src_off      = resident.scale_off;
+        job.p2_residency_hit   = true;
+        job.p2_residency_slot  = resident_slot;
+        job.p2_residency_epoch = resident.epoch;
+        job.p2_residency_seal  = resident.seal;
+        g_p2_residency_avoided_cpu_pack_bytes += (long long) weight_bytes;
+        lookahead = candidate;
+        ++g_p2_pack_dma_pipeline_eligible_jobs;
+        return true;
     }
 
     const size_t h0_end       = candidate.helper1_pair_begin;
@@ -3516,8 +3546,10 @@ static bool fpga_p2_dma_pipeline_consume(fpga_p2_dma_pipeline_lookahead_t & look
         lookahead.job.group_blocks != expected_group_blocks || lookahead.job.col != expected_col ||
         lookahead.job.tile_id != expected_tile_id || lookahead.job.weight_src_off == 0U ||
         lookahead.job.scale_src_off == 0U || lookahead.job.bank != (int) (expected_tile_id & 1U) ||
-        !fpga_p2_dma_pipeline_slot_ranges(lookahead.job.weight_src_off, lookahead.job.scale_src_off,
-                                           lookahead.job.weight_bytes, lookahead.job.scale_bytes)) {
+        !(lookahead.job.p2_residency_hit ?
+              fpga_p2_residency_job_still_valid(lookahead.job) :
+              fpga_p2_dma_pipeline_slot_ranges(lookahead.job.weight_src_off, lookahead.job.scale_src_off,
+                                               lookahead.job.weight_bytes, lookahead.job.scale_bytes))) {
         return false;
     }
     job                = lookahead.job;
@@ -3528,6 +3560,9 @@ static bool fpga_p2_dma_pipeline_consume(fpga_p2_dma_pipeline_lookahead_t & look
 }
 
 static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t & lookahead) {
+    if (lookahead.valid && !lookahead.consumed && lookahead.job.p2_residency_hit) {
+        return !lookahead.worker_submitted && !lookahead.worker1_submitted && !lookahead.worker2_submitted;
+    }
     if (lookahead.helper_count == 3 && !lookahead.worker2_submitted) return false;
     if (!lookahead.worker1_submitted) return false;
     if (!lookahead.valid || lookahead.consumed || !lookahead.worker_submitted) {
@@ -3791,7 +3826,7 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
     const long long weight_select0 = now_us();
     const uint32_t residency_slot =
         g_p2_weight_residency_enabled ?
-            fpga_p2_residency_select_or_build(src0, weight_data_base, row0, rows, k_block0, group_blocks, group_beats) :
+            fpga_p2_residency_lookup(src0, row0, rows, k_block0, group_blocks, group_beats) :
             P2_WEIGHT_RESIDENCY_NO_SLOT;
     if (residency_slot == P2_WEIGHT_RESIDENCY_INVALID_SLOT) {
         LOGE("P2_RESIDENCY_HOST_METADATA_FAIL job=%u tile=%u action=no_dma_no_start_no_direct_stage", job.job_id,
@@ -3809,6 +3844,9 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
             return false;
         }
         job.weight_src_off     = resident.qs_off;
+        // P3 PARAM holds weight scales only, so the resident copy is the DMA source.
+        // P2 prompt entries also carry the activation scale and stay in staging.
+        if (job.p3_split_scale) job.scale_src_off = resident.scale_off;
         job.p2_residency_hit   = true;
         job.p2_residency_slot  = residency_slot;
         job.p2_residency_epoch = resident.epoch;
@@ -4098,39 +4136,8 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
         dst[1] = second;
 #endif
     };
-    if (!fused_direct_pack && job.p2_residency_hit) {
-        if (job.p2_residency_slot >= g_p2_resident_tiles.size() ||
-            !fpga_p2_residency_host_metadata_shape_valid(g_p2_resident_tiles[job.p2_residency_slot]) ||
-            g_p2_resident_tiles[job.p2_residency_slot].scale_count != scale_shape.entries) {
-            fpga_p2_residency_poison_slot(job.p2_residency_slot, "param_host_scale_read_invalid");
-            LOGE("P2_RESIDENCY_HOST_METADATA_FAIL job=%u tile=%u slot=%u action=no_dma_no_start", job.job_id,
-                 job.tile_id, job.p2_residency_slot);
-            return false;
-        }
-        const uint16_t * weight_scale = g_p2_resident_tiles[job.p2_residency_slot].scale_bits.data();
-        for (int row = 0; row < rows; ++row) {
-            if (job.p3_split_scale) {
-                fpga_p3_store_scale_row(reinterpret_cast<volatile uint16_t *>(scale_words) + (size_t) row * group_blocks,
-                                        weight_scale + (size_t) row * group_blocks, group_blocks);
-                continue;
-            }
-            int gb = 0;
-            // An odd preceding row can leave the next row only 4-byte aligned.
-            if ((reinterpret_cast<uintptr_t>(scale_out) & 7U) != 0U) {
-                *scale_out++ = fpga_p2_pack_scale_entry((uint16_t) act_group[gb++].d, *weight_scale++);
-            }
-            for (; gb + 1 < group_blocks; gb += 2) {
-                const uint32_t first = fpga_p2_pack_scale_entry((uint16_t) act_group[gb].d, weight_scale[0]);
-                const uint32_t second = fpga_p2_pack_scale_entry((uint16_t) act_group[gb + 1].d, weight_scale[1]);
-                store_scale_pair(scale_out, first, second);
-                scale_out += 2;
-                weight_scale += 2;
-            }
-            if (gb < group_blocks) {
-                *scale_out++ = fpga_p2_pack_scale_entry((uint16_t) act_group[gb].d, *weight_scale++);
-            }
-        }
-    } else if (!fused_direct_pack) {
+    const bool resident_p3_scale = job.p2_residency_hit && job.p3_split_scale;
+    if (!fused_direct_pack && !resident_p3_scale) {
         for (int row = 0; row < rows; ++row) {
             const block_q8_0_t * weight_row =
                 weight_block_from_base(src0, weight_data_base, row0 + row, k_block0);
@@ -4157,7 +4164,9 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
             }
         }
     }
-    if (job.p3_split_scale) {
+    if (resident_p3_scale) {
+        // Scale and its zero padding were written once by the residency builder.
+    } else if (job.p3_split_scale) {
         volatile uint16_t * halves = reinterpret_cast<volatile uint16_t *>(scale_words);
         for (size_t i = scale_shape.entries; i < job.scale_bytes / sizeof(uint16_t); ++i) halves[i] = 0U;
     } else {
@@ -4473,10 +4482,9 @@ static size_t fpga_p2_residency_bucket(uint64_t key_hash) {
 }
 
 static uint32_t fpga_p2_residency_metadata_seal(uint32_t tile_seal,
-                                                uint32_t scale_crc32,
                                                 size_t   scale_count,
                                                 uint64_t validated_epoch) {
-    uint64_t mix = ((uint64_t) tile_seal << 32U) | scale_crc32;
+    uint64_t mix = (uint64_t) tile_seal << 32U;
     mix = fpga_p2_residency_hash_mix(mix, (uint64_t) scale_count);
     mix = fpga_p2_residency_hash_mix(mix, validated_epoch);
     mix ^= 0x4d4554415343414cULL; // "METASCAL"
@@ -4507,16 +4515,15 @@ static bool fpga_p2_residency_range_end(uint32_t begin, size_t bytes, uint32_t l
 
 static bool fpga_p2_residency_host_metadata_shape_valid(const fpga_p2_resident_tile_t & tile) {
     return tile.sealed && !tile.poisoned && tile.scale_count != 0U &&
-           tile.scale_count == tile.scale_bits.size() &&
            tile.scale_count == tile.scale_bytes / sizeof(uint16_t);
 }
 
-// O(1) check: the scale vector was CRC-validated when the tile was built.
+// O(1) check: the DDR payload was verified by full readback when the tile was built.
 static bool fpga_p2_residency_host_metadata_valid(const fpga_p2_resident_tile_t & tile) {
     return fpga_p2_residency_host_metadata_shape_valid(tile) && tile.metadata_validated_epoch != 0U &&
            tile.metadata_validated_epoch == tile.epoch &&
            tile.metadata_validated_epoch == g_p2_weight_residency_epoch && tile.metadata_seal != 0U &&
-           tile.metadata_seal == fpga_p2_residency_metadata_seal(tile.seal, tile.scale_crc32, tile.scale_count,
+           tile.metadata_seal == fpga_p2_residency_metadata_seal(tile.seal, tile.scale_count,
                                                                  tile.metadata_validated_epoch);
 }
 
@@ -4586,6 +4593,14 @@ static void fpga_p2_residency_poison_slot(uint32_t slot, const char * reason) {
 // Prefix/tail bytes keep accesses bounded for unaligned or short spans.
 static void fpga_p2_residency_store(volatile uint8_t * dst, const uint8_t * src, size_t bytes) {
     size_t i = 0;
+#if defined(__aarch64__)
+    if (((uintptr_t) dst & 15U) == 0U) {
+        for (; bytes - i >= 32U; i += 32U) {
+            __asm__ __volatile__("ldp q16, q17, [%1]\n\tstp q16, q17, [%0]"
+                                 : : "r"(dst + i), "r"(src + i) : "v16", "v17", "memory");
+        }
+    }
+#endif
     for (; i < bytes && ((uintptr_t) (dst + i) & 7U); ++i) dst[i] = src[i];
     for (; bytes - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
         uint64_t word;
@@ -4599,6 +4614,21 @@ static void fpga_p2_residency_store(volatile uint8_t * dst, const uint8_t * src,
 static size_t fpga_p2_residency_mismatch(const volatile uint8_t * src, const uint8_t * expected,
                                         size_t bytes, uint8_t * actual) {
     size_t i = 0;
+#if defined(__aarch64__)
+    if (((uintptr_t) src & 15U) == 0U) {
+        for (; bytes - i >= 32U; i += 32U) {
+            alignas(16) uint8_t observed[32];
+            __asm__ __volatile__("ldp q16, q17, [%1]\n\tstp q16, q17, [%0]"
+                                 : : "r"(observed), "r"(src + i) : "v16", "v17", "memory");
+            if (memcmp(observed, expected + i, sizeof(observed)) != 0) {
+                size_t j = 0;
+                while (observed[j] == expected[i + j]) ++j;
+                *actual = observed[j];
+                return i + j;
+            }
+        }
+    }
+#endif
     for (; i < bytes && ((uintptr_t) (src + i) & 7U); ++i) {
         *actual = src[i];
         if (*actual != expected[i]) return i;
@@ -4625,15 +4655,14 @@ static size_t fpga_p2_residency_mismatch(const volatile uint8_t * src, const uin
     return bytes;
 }
 
-// Returns a sealed slot (hit or new build), NO_SLOT on a capacity/collision miss
-// (caller stages directly), or INVALID_SLOT on validation failure (caller aborts).
-static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor * src0,
-                                                        const void *               weight_data_base,
-                                                        int64_t                    row0,
-                                                        int                        rows,
-                                                        int64_t                    k_block0,
-                                                        int                        group_blocks,
-                                                        int                        group_beats) {
+// Read-only: returns a sealed slot, NO_SLOT when the tile is not resident (caller packs to
+// staging), or INVALID_SLOT when a matching entry fails its identity check (caller aborts).
+static uint32_t fpga_p2_residency_lookup_impl(const struct ggml_tensor * src0,
+                                              int64_t                    row0,
+                                              int                        rows,
+                                              int64_t                    k_block0,
+                                              int                        group_blocks,
+                                              int                        group_beats) {
     if (!g_p2_weight_residency_enabled) {
         return P2_WEIGHT_RESIDENCY_NO_SLOT;
     }
@@ -4648,7 +4677,6 @@ static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor 
         g_p2_residency_miss_alignment++;
         return P2_WEIGHT_RESIDENCY_NO_SLOT;
     }
-    const size_t payload_bytes = qs_padded + scale_padded;
     if (qs_bytes == 0U || scale_bytes == 0U) {
         g_p2_residency_misses++;
         g_p2_residency_miss_shape++;
@@ -4657,14 +4685,13 @@ static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor 
     const uint64_t key_hash =
         fpga_p2_residency_key_hash(src0, row0, rows, k_block0, group_blocks, group_beats, qs_bytes, scale_bytes);
     const size_t bucket = fpga_p2_residency_bucket(key_hash);
-    size_t insertion_bucket = P2_WEIGHT_RESIDENCY_INDEX_BUCKETS;
     for (size_t probe = 0; probe < P2_WEIGHT_RESIDENCY_INDEX_MAX_PROBES; ++probe) {
         const size_t index_bucket = (bucket + probe) & (P2_WEIGHT_RESIDENCY_INDEX_BUCKETS - 1U);
         g_p2_residency_probe_count++;
         const uint32_t indexed_slot = g_p2_residency_index[index_bucket];
         if (indexed_slot == P2_WEIGHT_RESIDENCY_NO_SLOT) {
-            insertion_bucket = index_bucket;
-            break;
+            g_p2_residency_misses++;
+            return P2_WEIGHT_RESIDENCY_NO_SLOT;
         }
         if (indexed_slot >= g_p2_resident_tiles.size()) {
             g_p2_residency_misses++;
@@ -4697,8 +4724,8 @@ static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor 
         if (!fpga_p2_residency_host_metadata_valid_timed(tile)) {
             g_p2_residency_misses++;
             g_p2_residency_miss_mismatch++;
-            fpga_p2_residency_poison_slot(indexed_slot, "host_scale_crc_or_metadata_seal_mismatch");
-            fpga_p2_residency_log("MISS", "reason=host_scale_crc_or_metadata_seal_mismatch "
+            fpga_p2_residency_poison_slot(indexed_slot, "metadata_seal_mismatch");
+            fpga_p2_residency_log("MISS", "reason=metadata_seal_mismatch "
                                   "action=fail_closed_no_direct_stage bucket=%zu probe=%zu slot=%u",
                                   index_bucket, probe, indexed_slot);
             return P2_WEIGHT_RESIDENCY_INVALID_SLOT;
@@ -4716,252 +4743,248 @@ static uint32_t fpga_p2_residency_select_or_build_impl(const struct ggml_tensor 
         g_p2_residency_host_metadata_hits++;
         return indexed_slot;
     }
-    if (insertion_bucket == P2_WEIGHT_RESIDENCY_INDEX_BUCKETS) {
-        g_p2_residency_misses++;
-        g_p2_residency_probe_exhausted++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    const size_t budget_bytes = (size_t) g_p2_weight_residency_budget_mb * 1024U * 1024U;
-    const uint64_t budget_end64 = (uint64_t) WEIGHT_CACHE_BASE + (uint64_t) budget_bytes;
-    uint32_t allocation_end = 0;
-    if (budget_end64 > P2_WEIGHT_RESIDENCY_END ||
-        !fpga_p2_residency_range_end(g_p2_residency_next_off, payload_bytes, (uint32_t) budget_end64, &allocation_end)) {
-        g_p2_residency_misses++;
-        g_p2_residency_miss_capacity++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    // Builds are optional: skip while the scheduler owns a bank instead of blocking.
-    if (g_pingpong_scheduler_enabled) {
-        mmio_fence();
-        const uint32_t status_before = vpu_rd32(REG_STATUS);
-        const uint32_t bank_stat     = vpu_rd32(REG_BANK_STAT);
-        const uint32_t slot_state    = vpu_rd32(REG_SLOT_STATE);
-        const uint32_t desc_flags    = vpu_rd32(REG_DESC_FLAGS);
-        const uint32_t status_after  = vpu_rd32(REG_STATUS);
-        mmio_fence();
-        const bool scheduler_registers_idle = status_before == status_after && (status_before & STATUS_BUSY) == 0U &&
-                                       (bank_stat & BANK_STAT_BUSY) == 0U &&
-                                       slot_state == fpga_slot_state_word(0, FPGA_SLOT_FREE, FPGA_SLOT_FREE) &&
-                                       desc_flags == 0U;
-        if (!scheduler_registers_idle) {
-            g_p2_residency_misses++;
-            g_p2_residency_miss_quiescence++;
-            return P2_WEIGHT_RESIDENCY_NO_SLOT;
-        }
-    }
-    if (!zdma_wait_channel_disabled("P2_RESIDENCY", "before_build") ||
-        !wait_spu_stream_quiescent("P2 residency build", false)) {
-        g_p2_residency_misses++;
-        g_p2_residency_miss_quiescence++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    mmio_fence();
-    if (vpu_rd32(REG_SLOT_STATE) != fpga_slot_state_word(0, FPGA_SLOT_FREE, FPGA_SLOT_FREE) ||
-        vpu_rd32(REG_DESC_FLAGS) != 0U) {
-        g_p2_residency_misses++;
-        g_p2_residency_miss_quiescence++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-
-    if (g_p2_residency_next_slot >= g_p2_resident_tiles.size()) {
-        g_p2_residency_misses++;
-        g_p2_residency_miss_capacity++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    const uint32_t slot = (uint32_t) g_p2_residency_next_slot++;
-    const long long build0 = now_us();
-
-    fpga_p2_resident_tile_t pending = {};
-    pending.enabled        = true;
-    pending.building       = true;
-    pending.tensor         = src0;
-    pending.data           = src0->data;
-    pending.type           = src0->type;
-    pending.layout_version = P2_WEIGHT_RESIDENCY_LAYOUT_V2;
-    pending.row0           = row0;
-    pending.rows           = rows;
-    pending.k_block0       = k_block0;
-    pending.group_blocks   = group_blocks;
-    pending.group_beats    = group_beats;
-    pending.qs_bytes       = qs_bytes;
-    pending.scale_bytes    = scale_bytes;
-    pending.allocation_bytes = payload_bytes;
-    pending.qs_off         = g_p2_residency_next_off;
-    const uint64_t scale_off64 = (uint64_t) pending.qs_off + (uint64_t) qs_padded;
-    if (scale_off64 > UINT32_MAX) {
-        g_p2_residency_build_us += now_us() - build0;
-        g_p2_residency_misses++;
-        g_p2_residency_miss_range++;
-        fpga_p2_residency_log("MISS", "reason=scale_offset_overflow action=direct_stage slot=%u", slot);
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    pending.scale_off      = (uint32_t) scale_off64;
-    pending.epoch          = g_p2_weight_residency_epoch;
-    pending.stream_protocol = g_stream_protocol_version;
-    pending.bitstream_id    = g_bitstream_id;
-    pending.p2_abi          = g_p2_stream_abi_signature;
-    pending.key_hash        = key_hash;
-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-        pending.ne[d] = src0->ne[d];
-        pending.nb[d] = src0->nb[d];
-    }
-    if (!ddr_range_fits(pending.qs_off, pending.qs_bytes) || !ddr_range_fits(pending.scale_off, pending.scale_bytes) ||
-        allocation_end > P2_WEIGHT_RESIDENCY_END || allocation_end > (uint32_t) DDR_REGION_SIZE ||
-        DDR_BASE_PHYS > UINT64_MAX - (uint64_t) allocation_end ||
-        DDR_BASE_PHYS + (uint64_t) allocation_end > DDR_END_EXCLUSIVE) {
-        g_p2_residency_build_us += now_us() - build0;
-        g_p2_residency_misses++;
-        g_p2_residency_miss_range++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    // Reserve before touching DDR. A failed slot remains poisoned and its
-    // physical range is never recycled during this process epoch.
-    g_p2_residency_next_off = allocation_end;
-
-    std::vector<uint8_t> expected_qs(qs_bytes);
-    std::vector<uint8_t> expected_scales(scale_bytes);
-    pending.scale_bits.resize(scale_bytes / sizeof(uint16_t));
-    for (int row = 0; row < rows; ++row) {
-        for (int gb = 0; gb < group_blocks; ++gb) {
-            const block_q8_0_t * wb = weight_block_from_base(src0, weight_data_base, row0 + row, k_block0 + gb);
-            const size_t scale_index = (size_t) row * (size_t) group_blocks + (size_t) gb;
-            const uint16_t weight_scale_bits = (uint16_t) wb->d;
-            pending.scale_bits[scale_index]        = weight_scale_bits;
-            expected_scales[scale_index * 2U]     = (uint8_t) (weight_scale_bits & 0xffU);
-            expected_scales[scale_index * 2U + 1U] = (uint8_t) ((weight_scale_bits >> 8) & 0xffU);
-            for (int beat = 0; beat < VPU_BLOCK_BEATS; ++beat) {
-                size_t word = 0;
-                if (!fpga_weight_layout_word_index(rows, group_beats, row, gb * VPU_BLOCK_BEATS + beat, &word)) {
-                    g_p2_residency_build_us += now_us() - build0;
-                    g_p2_residency_misses++;
-                    g_p2_residency_miss_range++;
-                    fpga_p2_residency_log("VERIFY_FAIL", "reason=layout_offset_overflow row=%d gb=%d beat=%d",
-                                          row, gb, beat);
-                    return P2_WEIGHT_RESIDENCY_NO_SLOT;
-                }
-                memcpy(expected_qs.data() + word * 16U, wb->qs + beat * VPU_NUM_LANES, 16U);
-            }
-        }
-    }
-    volatile uint8_t * dst_qs = (volatile uint8_t *) ddr_ptr(pending.qs_off, qs_bytes);
-    volatile uint8_t * dst_scales = (volatile uint8_t *) ddr_ptr(pending.scale_off, scale_bytes);
-    fpga_p2_residency_store(dst_qs, expected_qs.data(), qs_bytes);
-    fpga_p2_residency_store(dst_scales, expected_scales.data(), scale_bytes);
-    // Keep the odd-row companion explicit even though expected_qs was
-    // zero-initialized: no prior resident payload may leak into VPU2's pair.
-    fpga_weight_layout_zero_padded_companion(pending.qs_off, rows, group_beats);
-    if (!fpga_p2_ddr_sync(pending.qs_off, qs_bytes, false, "p2_residency_qs") ||
-        !fpga_p2_ddr_sync(pending.scale_off, scale_bytes, false, "p2_residency_scales")) {
-        g_p2_residency_build_us += now_us() - build0;
-        fpga_p2_residency_log("VERIFY_FAIL", "reason=ddr_write_sync");
-        fpga_p2_residency_poison_slot(slot, "ddr_write_sync");
-        g_p2_residency_build_failures++;
-        g_p2_residency_misses++;
-        g_p2_residency_miss_verify++;
-        return P2_WEIGHT_RESIDENCY_NO_SLOT;
-    }
-    const volatile uint8_t * verify_qs = (volatile const uint8_t *) ddr_ptr(pending.qs_off, qs_bytes);
-    const volatile uint8_t * verify_scales = (volatile const uint8_t *) ddr_ptr(pending.scale_off, scale_bytes);
-    {
-        uint8_t actual = 0;
-        const size_t i = fpga_p2_residency_mismatch(verify_qs, expected_qs.data(), qs_bytes, &actual);
-        if (i != qs_bytes) {
-            g_p2_residency_build_us += now_us() - build0;
-            fpga_p2_residency_log("VERIFY_FAIL", "kind=qs offset=%zu expected=0x%02x actual=0x%02x", i,
-                                  expected_qs[i], actual);
-            fpga_p2_residency_poison_slot(slot, "qs_readback_mismatch");
-            g_p2_residency_build_failures++;
-            g_p2_residency_misses++;
-            g_p2_residency_miss_verify++;
-            return P2_WEIGHT_RESIDENCY_NO_SLOT;
-        }
-    }
-    {
-        uint8_t actual = 0;
-        const size_t i = fpga_p2_residency_mismatch(verify_scales, expected_scales.data(), scale_bytes, &actual);
-        if (i != scale_bytes) {
-            g_p2_residency_build_us += now_us() - build0;
-            fpga_p2_residency_log("VERIFY_FAIL", "kind=scale offset=%zu expected=0x%02x actual=0x%02x", i,
-                                  expected_scales[i], actual);
-            fpga_p2_residency_poison_slot(slot, "scale_readback_mismatch");
-            g_p2_residency_build_failures++;
-            g_p2_residency_misses++;
-            g_p2_residency_miss_verify++;
-            return P2_WEIGHT_RESIDENCY_NO_SLOT;
-        }
-    }
-    uint32_t crc = fpga_crc32_update(0xFFFFFFFFU, expected_qs.data(), expected_qs.size());
-    pending.crc32 = ~fpga_crc32_update(crc, expected_scales.data(), expected_scales.size());
-    pending.scale_count = pending.scale_bits.size();
-    pending.scale_crc32 = ~fpga_crc32_update(0xFFFFFFFFU, expected_scales.data(), expected_scales.size());
-    // Two-phase seal: pending metadata is published only after exact readback,
-    // then the nonzero seal makes it selectable by a later job.
-    pending.seal = pending.crc32 ^ 0xA5C35A3CU;
-    if (pending.seal == 0U) pending.seal = 1U;
-    pending.building = false;
-    pending.sealed   = true;
-    // Sealed after readback and CRC checks, so reuse can trust it without re-hashing.
-    pending.metadata_validated_epoch = pending.epoch;
-    pending.metadata_seal = fpga_p2_residency_metadata_seal(
-        pending.seal, pending.scale_crc32, pending.scale_count, pending.metadata_validated_epoch);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_p2_resident_tiles[slot] = pending;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_p2_residency_index[insertion_bucket] = slot;
-    g_p2_resident_tile_count++;
-    g_p2_residency_builds++;
-    g_p2_residency_build_us += now_us() - build0;
-    g_p2_residency_logical_bytes += (long long) (pending.qs_bytes + pending.scale_bytes);
-    return slot;
+    g_p2_residency_misses++;
+    g_p2_residency_probe_exhausted++;
+    return P2_WEIGHT_RESIDENCY_NO_SLOT;
 }
 
-static uint32_t fpga_p2_residency_select_or_build(const struct ggml_tensor * src0,
-                                                   const void *               weight_data_base,
-                                                   int64_t                    row0,
-                                                   int                        rows,
-                                                   int64_t                    k_block0,
-                                                   int                        group_blocks,
-                                                   int                        group_beats) {
+static uint32_t fpga_p2_residency_lookup(const struct ggml_tensor * src0,
+                                         int64_t                    row0,
+                                         int                        rows,
+                                         int64_t                    k_block0,
+                                         int                        group_blocks,
+                                         int                        group_beats) {
     const long long select0 = now_us();
-    const uint32_t slot = fpga_p2_residency_select_or_build_impl(src0, weight_data_base, row0, rows, k_block0,
-                                                                   group_blocks, group_beats);
+    const uint32_t  slot    = fpga_p2_residency_lookup_impl(src0, row0, rows, k_block0, group_blocks, group_beats);
     g_p2_residency_select_us += now_us() - select0;
     return slot;
 }
 
-// Read-only admission probe for the DMA packing pipeline.  It never reserves
-// a residency slot, writes DDR, polls hardware, or changes residency state.
-static bool fpga_p2_residency_contains(const struct ggml_tensor * src0,
-                                       int64_t                    row0,
-                                       int                        rows,
-                                       int64_t                    k_block0,
-                                       int                        group_blocks,
-                                       int                        group_beats,
-                                       size_t                     weight_bytes) {
-    if (!g_p2_weight_residency_enabled || !src0 || rows <= 0 || group_blocks <= 0 || group_beats <= 0) {
+static bool fpga_p2_residency_hw_idle() {
+    mmio_fence();
+    const uint32_t status_before = vpu_rd32(REG_STATUS);
+    const uint32_t bank_stat     = vpu_rd32(REG_BANK_STAT);
+    const uint32_t slot_state    = vpu_rd32(REG_SLOT_STATE);
+    const uint32_t desc_flags    = vpu_rd32(REG_DESC_FLAGS);
+    const uint32_t status_after  = vpu_rd32(REG_STATUS);
+    mmio_fence();
+    return status_before == status_after && (status_before & STATUS_BUSY) == 0U &&
+           (bank_stat & BANK_STAT_BUSY) == 0U &&
+           slot_state == fpga_slot_state_word(0, FPGA_SLOT_FREE, FPGA_SLOT_FREE) && desc_flags == 0U &&
+           zdma_wait_channel_disabled("P2_RESIDENCY", "before_build") &&
+           wait_spu_stream_quiescent("P2 residency build", false);
+}
+
+// Packs one tile into the normal-RAM build buffers: main thread plus the three idle helpers.
+static bool fpga_p2_residency_pack_ram(const struct ggml_tensor * src0, int64_t row0, int rows, int64_t k_block0,
+                                       int group_blocks, int group_beats) {
+    volatile uint32_t * const weight = reinterpret_cast<volatile uint32_t *>(g_p2_residency_build_weight);
+    volatile uint16_t * const scale  = reinterpret_cast<volatile uint16_t *>(g_p2_residency_build_scale);
+    const size_t pair_count     = ((size_t) rows + 1U) / 2U;
+    const size_t words_per_pair = (size_t) group_beats * 8U;
+    const int    parts          = pair_count >= 4U ? 4 : 1;
+    uint64_t     generation[3]  = { 0U, 0U, 0U };
+    const auto   part_at        = [&](int part) { return pair_count * (size_t) part / (size_t) parts; };
+    for (int worker = 0; worker + 1 < parts; ++worker) {
+        const size_t begin = part_at(worker + 1);
+        const size_t end   = part_at(worker + 2);
+        fpga_p2_pack_worker_task_t task = {};
+        if (!fpga_p2_pack_worker_next_generation(&generation[worker], false, worker)) {
+            fpga_fatal("P2 residency helper %d unavailable", worker);
+        }
+        task.src0                   = src0;
+        task.weight_data_base       = src0->data;
+        task.row0                   = row0;
+        task.k_block0               = k_block0;
+        task.rows                   = rows;
+        task.group_blocks           = group_blocks;
+        task.group_beats            = group_beats;
+        task.pair_begin             = begin;
+        task.pair_end               = end;
+        task.dst_words              = weight;
+        task.expected_words         = (end - begin) * words_per_pair;
+        task.generation             = generation[worker];
+        task.expected_scale_entries =
+            fpga_p2_pack_helper_scale_entries(begin, end, (size_t) rows, (size_t) group_blocks);
+        task.p3_scale               = true;
+        task.p3_scale_halves        = scale;
+        if (!fpga_p2_pack_worker_submit(task, false, worker)) {
+            fpga_fatal("P2 residency helper %d submit failed", worker);
+        }
+    }
+    size_t words = 0U, scales = 0U;
+    bool   ok = fpga_pack_direct_weight_p3scale_pair_range(weight, scale, src0, src0->data, row0, k_block0, rows,
+                                                           group_blocks, group_beats, 0U, part_at(1), true, &words,
+                                                           &scales);
+    for (int worker = 0; worker + 1 < parts; ++worker) {
+        size_t    helper_words = 0U, helper_scales = 0U;
+        long long service = 0, wait = 0;
+        ok = fpga_p2_pack_worker_wait(generation[worker], &helper_words, &service, &wait, &helper_scales, nullptr,
+                                      worker) && ok;
+        words += helper_words;
+        scales += helper_scales;
+    }
+    return ok && words == pair_count * words_per_pair && scales == (size_t) rows * (size_t) group_blocks;
+}
+
+// Printed to the terminal and the log before the first write into each new 16 MiB block,
+// so a board freeze still shows the last address range that was about to be touched.
+static void fpga_p2_residency_mark_blocks(uint32_t allocation_end) {
+    constexpr uint32_t block = 16U * 1024U * 1024U;
+    while (g_p2_residency_marked_end < allocation_end) {
+        const uint64_t begin = DDR_BASE_PHYS + (uint64_t) g_p2_residency_marked_end;
+        g_p2_residency_marked_end += block;
+        const uint64_t end = DDR_BASE_PHYS + (uint64_t) g_p2_residency_marked_end;
+        fprintf(stderr, "[P2_RESIDENCY] block phys=[0x%llx,0x%llx)\n", (unsigned long long) begin,
+                (unsigned long long) end);
+        fflush(stderr);
+        fpga_p2_residency_log("BLOCK", "phys=[0x%llx,0x%llx) budget_mb=%lld", (unsigned long long) begin,
+                              (unsigned long long) end, g_p2_weight_residency_budget_mb);
+    }
+}
+
+// Builds one tile if it fits. Returns false only when building must stop for this process.
+static bool fpga_p2_residency_build_tile(const struct ggml_tensor * src0, int64_t row0, int rows, int64_t k_block0,
+                                         int group_blocks) {
+    const int    group_beats = group_blocks * VPU_BLOCK_BEATS;
+    const size_t qs_bytes    = weight_window_bytes_for_rows(rows, group_beats);
+    const size_t scale_bytes = (size_t) rows * (size_t) group_blocks * sizeof(uint16_t);
+    const size_t param_bytes = fpga_p3_param_bytes((size_t) rows * (size_t) group_blocks);
+    size_t       qs_padded = 0U, scale_padded = 0U;
+    if (qs_bytes == 0U || qs_bytes > sizeof(g_p2_residency_build_weight) || param_bytes == 0U ||
+        param_bytes > sizeof(g_p2_residency_build_scale) ||
+        !fpga_p2_residency_align_up(qs_bytes, WEIGHT_CACHE_ALIGN, &qs_padded) ||
+        !fpga_p2_residency_align_up(scale_bytes, WEIGHT_CACHE_ALIGN, &scale_padded)) {
+        g_p2_residency_miss_shape++;
+        return true;
+    }
+    const uint32_t budget_end =
+        WEIGHT_CACHE_BASE + (uint32_t) ((uint64_t) g_p2_weight_residency_budget_mb * 1024ULL * 1024ULL);
+    uint32_t allocation_end = 0U;
+    if (g_p2_residency_next_slot >= g_p2_resident_tiles.size() ||
+        !fpga_p2_residency_range_end(g_p2_residency_next_off, qs_padded + scale_padded, budget_end,
+                                     &allocation_end)) {
+        g_p2_residency_miss_capacity++;
+        return true;
+    }
+    const uint32_t qs_off    = g_p2_residency_next_off;
+    const uint32_t scale_off = qs_off + (uint32_t) qs_padded;
+    if (!ddr_range_fits(qs_off, qs_bytes) || !ddr_range_fits(scale_off, param_bytes)) {
+        g_p2_residency_miss_range++;
+        return true;
+    }
+    const uint64_t key_hash =
+        fpga_p2_residency_key_hash(src0, row0, rows, k_block0, group_blocks, group_beats, qs_bytes, scale_bytes);
+    const size_t bucket = fpga_p2_residency_bucket(key_hash);
+    size_t       insertion_bucket = P2_WEIGHT_RESIDENCY_INDEX_BUCKETS;
+    for (size_t probe = 0; probe < P2_WEIGHT_RESIDENCY_INDEX_MAX_PROBES; ++probe) {
+        const size_t index_bucket = (bucket + probe) & (P2_WEIGHT_RESIDENCY_INDEX_BUCKETS - 1U);
+        if (g_p2_residency_index[index_bucket] == P2_WEIGHT_RESIDENCY_NO_SLOT) {
+            insertion_bucket = index_bucket;
+            break;
+        }
+    }
+    if (insertion_bucket == P2_WEIGHT_RESIDENCY_INDEX_BUCKETS) {
+        g_p2_residency_probe_exhausted++;
+        return true;
+    }
+
+    const long long build0 = now_us();
+    if (!fpga_p2_residency_pack_ram(src0, row0, rows, k_block0, group_blocks, group_beats)) {
+        fpga_fatal("P2 residency pack failed row0=%lld rows=%d k_block0=%lld group_blocks=%d", (long long) row0, rows,
+                   (long long) k_block0, group_blocks);
+    }
+    memset(g_p2_residency_build_scale + scale_bytes, 0, param_bytes - scale_bytes);
+
+    // Reserve before touching DDR; a failed range is never reused in this process.
+    const uint32_t slot     = (uint32_t) g_p2_residency_next_slot++;
+    g_p2_residency_next_off = allocation_end;
+    fpga_p2_residency_mark_blocks(allocation_end);
+    volatile uint8_t * const ddr_weight = ddr_ptr(qs_off, qs_bytes);
+    volatile uint8_t * const ddr_scale  = ddr_ptr(scale_off, param_bytes);
+    fpga_p2_residency_store(ddr_weight, g_p2_residency_build_weight, qs_bytes);
+    fpga_p2_residency_store(ddr_scale, g_p2_residency_build_scale, param_bytes);
+    uint8_t    actual  = 0U;
+    const bool sync_ok = fpga_p2_ddr_sync(qs_off, qs_bytes, false, "p2_residency_qs") &&
+                         fpga_p2_ddr_sync(scale_off, param_bytes, false, "p2_residency_scales");
+    const size_t qs_bad    = !sync_ok ? 0U :
+        fpga_p2_residency_mismatch(ddr_weight, g_p2_residency_build_weight, qs_bytes, &actual);
+    const size_t scale_bad = qs_bad != qs_bytes ? 0U :
+        fpga_p2_residency_mismatch(ddr_scale, g_p2_residency_build_scale, param_bytes, &actual);
+    if (qs_bad != qs_bytes || scale_bad != param_bytes) {
+        g_p2_residency_build_failures++;
+        g_p2_residency_miss_verify++;
+        g_p2_residency_build_us += now_us() - build0;
+        LOGE("P2 residency readback failed slot=%u sync_ok=%d qs_off=0x%08x qs_bad=%zu/%zu scale_bad=%zu/%zu "
+             "actual=0x%02x action=stop_building",
+             slot, sync_ok ? 1 : 0, qs_off, qs_bad, qs_bytes, scale_bad, param_bytes, actual);
         return false;
     }
-    const size_t scale_bytes = (size_t) rows * (size_t) group_blocks * sizeof(uint16_t);
-    const uint64_t key_hash =
-        fpga_p2_residency_key_hash(src0, row0, rows, k_block0, group_blocks, group_beats, weight_bytes, scale_bytes);
-    const size_t bucket = fpga_p2_residency_bucket(key_hash);
-    for (size_t probe = 0; probe < P2_WEIGHT_RESIDENCY_INDEX_MAX_PROBES; ++probe) {
-        const uint32_t slot = g_p2_residency_index[(bucket + probe) & (P2_WEIGHT_RESIDENCY_INDEX_BUCKETS - 1U)];
-        if (slot == P2_WEIGHT_RESIDENCY_NO_SLOT) return false;
-        if (slot >= g_p2_resident_tiles.size()) return false;
-        const fpga_p2_resident_tile_t & tile = g_p2_resident_tiles[slot];
-        if (tile.key_hash != key_hash || !tile.enabled || tile.building || !tile.sealed || tile.poisoned ||
-            tile.epoch != g_p2_weight_residency_epoch ||
-            tile.stream_protocol != g_stream_protocol_version || tile.bitstream_id != g_bitstream_id ||
-            tile.p2_abi != g_p2_stream_abi_signature) {
-            continue;
-        }
-        if (fpga_p2_residency_identity_matches(tile, src0, row0, rows, k_block0, group_blocks, group_beats,
-                                               weight_bytes, scale_bytes)) {
-            return true;
+
+    fpga_p2_resident_tile_t tile = {};
+    tile.enabled          = true;
+    tile.sealed           = true;
+    tile.tensor           = src0;
+    tile.data             = src0->data;
+    tile.type             = src0->type;
+    tile.layout_version   = P2_WEIGHT_RESIDENCY_LAYOUT_V2;
+    tile.row0             = row0;
+    tile.rows             = rows;
+    tile.k_block0         = k_block0;
+    tile.group_blocks     = group_blocks;
+    tile.group_beats      = group_beats;
+    tile.qs_bytes         = qs_bytes;
+    tile.scale_bytes      = scale_bytes;
+    tile.allocation_bytes = qs_padded + scale_padded;
+    tile.qs_off           = qs_off;
+    tile.scale_off        = scale_off;
+    tile.epoch            = g_p2_weight_residency_epoch;
+    tile.stream_protocol  = g_stream_protocol_version;
+    tile.bitstream_id     = g_bitstream_id;
+    tile.p2_abi           = g_p2_stream_abi_signature;
+    tile.key_hash         = key_hash;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        tile.ne[d] = src0->ne[d];
+        tile.nb[d] = src0->nb[d];
+    }
+    tile.scale_count              = scale_bytes / sizeof(uint16_t);
+    tile.seal                     = ((uint32_t) key_hash ^ (uint32_t) (key_hash >> 32U) ^ qs_off) | 1U;
+    tile.metadata_validated_epoch = tile.epoch;
+    tile.metadata_seal =
+        fpga_p2_residency_metadata_seal(tile.seal, tile.scale_count, tile.metadata_validated_epoch);
+    g_p2_resident_tiles[slot]              = tile;
+    g_p2_residency_index[insertion_bucket] = slot;
+    g_p2_resident_tile_count++;
+    g_p2_residency_builds++;
+    g_p2_residency_build_us += now_us() - build0;
+    g_p2_residency_logical_bytes += (long long) (qs_bytes + scale_bytes);
+    return true;
+}
+
+// Called at the start of a matmul, while no tile or helper task is in flight. Each tensor is
+// offered once; tiles that do not fit the budget keep the direct staging path.
+static void fpga_p2_residency_build_tensor(const struct ggml_tensor * src0, int64_t n, int64_t nb) {
+    if (!g_p2_weight_residency_enabled || g_p2_residency_build_stopped || !g_p2_pack_dma_pipeline_enabled ||
+        std::find(g_p2_residency_scanned.begin(), g_p2_residency_scanned.end(), src0) !=
+            g_p2_residency_scanned.end()) {
+        return;
+    }
+    if (!fpga_p2_residency_hw_idle()) {
+        g_p2_residency_miss_quiescence++;
+        return;  // offered again at the next matmul of this tensor
+    }
+    g_p2_residency_scanned.push_back(src0);
+    for (int64_t row0 = 0; row0 < n; row0 += g_vpu_max_rows) {
+        const int rows = (int) std::min<int64_t>(g_vpu_max_rows, n - row0);
+        for (int64_t k_block0 = 0; k_block0 < nb;) {
+            const int group_blocks = packed_q8_group_blocks_for_rows(rows, (int) (nb - k_block0));
+            if (!fpga_p2_residency_build_tile(src0, row0, rows, k_block0, group_blocks)) {
+                g_p2_residency_build_stopped = true;
+                return;
+            }
+            k_block0 += group_blocks;
         }
     }
-    return false;
 }
 
 static bool fpga_p2_residency_job_still_valid(const fpga_tile_job_t & job) {
@@ -4971,6 +4994,8 @@ static bool fpga_p2_residency_job_still_valid(const fpga_tile_job_t & job) {
     const bool valid = g_p2_weight_residency_enabled && job.p2_residency_slot < g_p2_resident_tiles.size() &&
                        job.weight_src_off == g_p2_resident_tiles[job.p2_residency_slot].qs_off &&
                        job.weight_bytes == g_p2_resident_tiles[job.p2_residency_slot].qs_bytes &&
+                       (!job.p3_split_scale ||
+                        job.scale_src_off == g_p2_resident_tiles[job.p2_residency_slot].scale_off) &&
                        job.p2_residency_epoch == g_p2_resident_tiles[job.p2_residency_slot].epoch &&
                        job.p2_residency_seal == g_p2_resident_tiles[job.p2_residency_slot].seal &&
                        fpga_p2_residency_host_metadata_valid_timed(g_p2_resident_tiles[job.p2_residency_slot]) &&
@@ -5552,7 +5577,10 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
     if (!ready.valid || ready.consumed || ready.worker_submitted || ready.worker1_submitted ||
         ready.worker2_submitted || job.weight_prefetched || job.weight_bank_reused ||
         (job.bank & 1) == run_bank || job.weight_bytes == 0U ||
-        !fpga_p2_dma_pipeline_slot_ranges(job.weight_src_off, job.scale_src_off, job.weight_bytes, job.scale_bytes)) {
+        !(job.p2_residency_hit ?
+              fpga_p2_residency_job_still_valid(job) :
+              fpga_p2_dma_pipeline_slot_ranges(job.weight_src_off, job.scale_src_off, job.weight_bytes,
+                                               job.scale_bytes))) {
         LOGE("P2 WEIGHT prefetch precondition failed job=%u tile=%u", job.job_id, job.tile_id);
         return false;
     }
@@ -5616,6 +5644,8 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                                                     std::vector<float> &              accum) {
     (void) act_scales;
     (void) nb;
+    fpga_p2_residency_build_tensor(src0, n, nb);
+
     uint32_t        tile_id           = 0;
     fpga_tile_job_t slots[2]          = {};
     fpga_tile_job_t * running        = nullptr;
@@ -5647,35 +5677,8 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
             totals->host_accum_us += now_us() - store0;
         }
     };
-    const auto can_carry_to_row = [&](int next_rows) {
-        // Prompt columns retain their established staging/bank-reuse loop.
-        if (!overlap_results || m != 1) {
-            return false;
-        }
-        if (!g_p2_weight_residency_enabled || g_p2_residency_next_slot >= g_p2_resident_tiles.size()) {
-            return true;
-        }
-        // The first tile of a row runs with hardware idle, so it may build a resident entry.
-        const int blocks = packed_q8_group_blocks_for_rows(next_rows, (int) nb);
-        size_t qs_padded = 0;
-        size_t scales_padded = 0;
-        if (!fpga_p2_residency_align_up(weight_window_bytes_for_rows(next_rows, blocks * VPU_BLOCK_BEATS),
-                                        WEIGHT_CACHE_ALIGN, &qs_padded) ||
-            !fpga_p2_residency_align_up((size_t) next_rows * (size_t) blocks * sizeof(uint16_t),
-                                        WEIGHT_CACHE_ALIGN, &scales_padded) ||
-            qs_padded > std::numeric_limits<size_t>::max() - scales_padded ||
-            g_p2_weight_residency_budget_mb < 0) {
-            return false;
-        }
-        const uint64_t budget_end = (uint64_t) WEIGHT_CACHE_BASE +
-                                   (uint64_t) g_p2_weight_residency_budget_mb * 1024ULL * 1024ULL;
-        if (budget_end > P2_WEIGHT_RESIDENCY_END) {
-            return false;
-        }
-        uint32_t allocation_end = 0;
-        return !fpga_p2_residency_range_end(g_p2_residency_next_off, qs_padded + scales_padded,
-                                           (uint32_t) budget_end, &allocation_end);
-    };
+    // Prompt columns retain their established staging/bank-reuse loop.
+    const bool can_carry_to_row = overlap_results && m == 1;
 
     const bool pipeline_route = g_p2_pack_dma_pipeline_enabled && m == 1;
     // The lookahead spans K and row loops; it may hold the first tile of the next row.
@@ -5699,11 +5702,11 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
             fpga_prompt_weight_staging_t staging;
             const auto admit_next_tile = [&](const fpga_tile_job_t & current) {
                 if (!pipeline_route || lookahead.valid || current.weight_bank_reused ||
-                    current.p2_residency_hit ||
                     current.weight_bytes > P2_PIPELINE_WEIGHT_SLOT_BYTES ||
                     current.scale_bytes > P2_PIPELINE_SCALE_SLOT_BYTES || current.scale_bytes > P2_PIPELINE_PL_SCALE_BYTES ||
-                    current.weight_src_off != WEIGHT_BASE +
-                                                  (current.tile_id & 1U) * P2_PIPELINE_WEIGHT_SLOT_BYTES) {
+                    (!current.p2_residency_hit &&
+                     current.weight_src_off != WEIGHT_BASE +
+                                                   (current.tile_id & 1U) * P2_PIPELINE_WEIGHT_SLOT_BYTES)) {
                     return true;
                 }
                 int64_t next_col = current.col + 1;
@@ -5721,7 +5724,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     }
                     next_row0 = candidate_row0;
                     next_rows = (int) std::min<int64_t>(g_vpu_max_rows, n - candidate_row0);
-                    if (!can_carry_to_row(next_rows)) {
+                    if (!can_carry_to_row) {
                         return true;
                     }
                     next_k = 0;
@@ -5741,9 +5744,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                 if (!fpga_p2_dma_pipeline_geometry((size_t) next_rows, (size_t) next_group_blocks, next_group_beats,
                                                    &next_weight_bytes, &next_scale_bytes, &next_pairs,
                                                    &next_words_per_pair, &next_scale_entries, g_p3_matmul_active) ||
-                    next_pairs < 2U ||
-                    fpga_p2_residency_contains(src0, next_row0, next_rows, next_k, next_group_blocks, next_group_beats,
-                                               next_weight_bytes)) {
+                    next_pairs < 2U) {
                     return true;
                 }
                 (void) next_scale_bytes;
@@ -5989,8 +5990,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
         }
 
         const int64_t next_row0 = row0 + rows;
-        if (running && next_row0 < n &&
-            can_carry_to_row((int) std::min<int64_t>(g_vpu_max_rows, n - next_row0))) {
+        if (running && next_row0 < n && can_carry_to_row) {
             continue;
         }
         if (weight_prefetch && ((ready.valid && !ready.consumed) || lookahead.valid)) {
@@ -6334,6 +6334,9 @@ int fpga_init(void) {
     g_p2_resident_tile_count = 0;
     g_p2_residency_next_slot = 0;
     g_p2_residency_next_off = WEIGHT_CACHE_BASE;
+    g_p2_residency_scanned.clear();
+    g_p2_residency_build_stopped = false;
+    g_p2_residency_marked_end = WEIGHT_CACHE_BASE;
     g_p2_residency_graph_builds_start = 0;
     g_p2_residency_graph_build_us_start = 0;
     g_p2_residency_decode_builds = 0;
@@ -6698,6 +6701,11 @@ void fpga_cleanup(void) {
     }
     g_dma_map_base = nullptr;
     g_dma          = nullptr;
+
+    if (g_ddr_lock_fd >= 0) {
+        close(g_ddr_lock_fd);
+        g_ddr_lock_fd = -1;
+    }
 
     g_committed_stream_mode = -1;
     g_fpga_init_complete = false;
