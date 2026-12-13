@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 
-# Apply the temporary Gemma3 FPGA UIO overlay used by fpga_host.cpp.
-#
-# This overlay is intentionally temporary: configfs removes it at reboot.  The
-# script is idempotent, validates the live address map before applying it, and
-# can launch a command with the exact UIO devices pinned through environment
-# variables so the legacy high-DDR UIO node cannot be selected accidentally.
+# Apply a temporary MY_IP UIO overlay for fpga_host.cpp.
+# This script verifies MY_IP only. The host discovers and validates the existing
+# KR260 ddr_high resource; this script creates no DDR overlay or reservation.
+# The configfs overlay is temporary and removed at reboot.
 
 set -euo pipefail
 
@@ -14,9 +12,6 @@ readonly CONFIGFS_OVERLAYS="/sys/kernel/config/device-tree/overlays"
 readonly OVERLAY_DIR="${CONFIGFS_OVERLAYS}/${OVERLAY_NAME}"
 readonly MY_IP_BASE=$((0xA0000000))
 readonly MY_IP_SIZE=$((0x10000000))
-readonly DDR_BASE=$((0x70000000))
-readonly DDR_SIZE=$((0x10000000))
-readonly DDR_END=$((DDR_BASE + DDR_SIZE - 1))
 readonly ENV_FILE="/run/gemma3-fpga-uio.env"
 
 die() {
@@ -99,27 +94,9 @@ validate_uio() {
     info "$label verified device=/dev/$(basename "$sysfs") name=$name addr=$addr offset=$offset size=$size"
 }
 
-validate_low_ddr_not_system_ram() {
-    local range start_hex end_hex start end
-
-    while read -r range; do
-        [ -n "$range" ] || continue
-        start_hex=${range%-*}
-        end_hex=${range#*-}
-        start=$(hex_value "$start_hex")
-        end=$(hex_value "$end_hex")
-        if [ "$start" -le "$DDR_END" ] && [ "$end" -ge "$DDR_BASE" ]; then
-            die "low DDR staging range [0x70000000,0x80000000) overlaps Linux System RAM $range"
-        fi
-    done < <(sed -n 's/^\([0-9a-fA-F][0-9a-fA-F]*-[0-9a-fA-F][0-9a-fA-F]*\) : System RAM$/\1/p' /proc/iomem)
-
-    info "low DDR staging range [0x70000000,0x80000000) has no System RAM overlap"
-}
-
 write_overlay_source() {
     local dts=$1
     local need_my_ip=$2
-    local need_ddr=$3
     local fragment=0
 
     cat >"$dts" <<'EOF'
@@ -150,26 +127,6 @@ EOF
         fragment=$((fragment + 1))
     fi
 
-    if [ "$need_ddr" -eq 1 ]; then
-        cat >>"$dts" <<EOF
-    fragment@${fragment} {
-        target-path = "/";
-
-        __overlay__ {
-            #address-cells = <2>;
-            #size-cells = <2>;
-
-            fpga_ddr_low@70000000 {
-                compatible = "generic-uio";
-                linux,uio-name = "fpga_ddr_low";
-                reg = <0x0 0x70000000 0x0 0x10000000>;
-                status = "okay";
-            };
-        };
-    };
-EOF
-    fi
-
     cat >>"$dts" <<'EOF'
 };
 EOF
@@ -177,20 +134,18 @@ EOF
 
 write_env_file() {
     local my_ip_sysfs=$1
-    local ddr_sysfs=$2
     local my_ip_dev="/dev/$(basename "$my_ip_sysfs")"
-    local ddr_dev="/dev/$(basename "$ddr_sysfs")"
 
     umask 022
     cat >"$ENV_FILE" <<EOF
 export FPGA_VPU_UIO=${my_ip_dev}
-export FPGA_DDR_UIO=${ddr_dev}
+unset FPGA_DDR_UIO
 EOF
     info "runtime UIO environment written to $ENV_FILE"
 }
 
 apply_overlay() {
-    local state firmware my_ip_sysfs ddr_sysfs need_my_ip=1 need_ddr=1
+    local state firmware my_ip_sysfs need_my_ip=1
     local workdir dts dtbo
 
     require_root
@@ -204,7 +159,6 @@ apply_overlay() {
     firmware=$(cat /sys/class/fpga_manager/fpga0/firmware 2>/dev/null || true)
     info "FPGA manager state=$state firmware=${firmware:-unknown}"
 
-    validate_low_ddr_not_system_ram
 
     if my_ip_sysfs=$(find_unique_uio_resource "MY_IP" "$MY_IP_BASE"); then
         need_my_ip=0
@@ -213,15 +167,8 @@ apply_overlay() {
         rc=$?
         [ "$rc" -eq 1 ] || die "MY_IP UIO resource discovery failed"
     fi
-    if ddr_sysfs=$(find_unique_uio_resource "fpga_ddr_low" "$DDR_BASE"); then
-        need_ddr=0
-        validate_uio "$ddr_sysfs" "fpga_ddr_low" "$DDR_BASE" "$DDR_SIZE" "FPGA low DDR"
-    else
-        rc=$?
-        [ "$rc" -eq 1 ] || die "fpga_ddr_low UIO resource discovery failed"
-    fi
 
-    if [ "$need_my_ip" -eq 1 ] || [ "$need_ddr" -eq 1 ]; then
+    if [ "$need_my_ip" -eq 1 ]; then
         if [ -e "$OVERLAY_DIR" ]; then
             # Only this fixed, named configfs overlay may be removed.  The
             # idle gate above prevents its UIO mappings changing under llama.
@@ -232,7 +179,6 @@ apply_overlay() {
             # Re-discover after configfs removal: a resource observed above
             # may have belonged to the stale overlay and no longer exist.
             need_my_ip=1
-            need_ddr=1
             if my_ip_sysfs=$(find_unique_uio_resource "MY_IP" "$MY_IP_BASE"); then
                 need_my_ip=0
                 validate_uio "$my_ip_sysfs" "MY_IP" "$MY_IP_BASE" 0x400000 "MY_IP"
@@ -240,22 +186,15 @@ apply_overlay() {
                 rc=$?
                 [ "$rc" -eq 1 ] || die "MY_IP UIO resource rediscovery failed"
             fi
-            if ddr_sysfs=$(find_unique_uio_resource "fpga_ddr_low" "$DDR_BASE"); then
-                need_ddr=0
-                validate_uio "$ddr_sysfs" "fpga_ddr_low" "$DDR_BASE" "$DDR_SIZE" "FPGA low DDR"
-            else
-                rc=$?
-                [ "$rc" -eq 1 ] || die "fpga_ddr_low UIO resource rediscovery failed"
-            fi
         fi
 
-        if [ "$need_my_ip" -eq 1 ] || [ "$need_ddr" -eq 1 ]; then
+        if [ "$need_my_ip" -eq 1 ]; then
 
             workdir=$(mktemp -d /tmp/gemma3-overlay.XXXXXX)
             dts="$workdir/${OVERLAY_NAME}.dts"
             dtbo="$workdir/${OVERLAY_NAME}.dtbo"
 
-            write_overlay_source "$dts" "$need_my_ip" "$need_ddr"
+            write_overlay_source "$dts" "$need_my_ip"
             dtc -@ -I dts -O dtb -o "$dtbo" "$dts"
             mkdir "$OVERLAY_DIR"
             cat "$dtbo" >"$OVERLAY_DIR/dtbo"
@@ -269,25 +208,20 @@ apply_overlay() {
     fi
 
     my_ip_sysfs=$(find_unique_uio_resource "MY_IP" "$MY_IP_BASE") || die "exact MY_IP UIO was not created"
-    ddr_sysfs=$(find_unique_uio_resource "fpga_ddr_low" "$DDR_BASE") || die "exact fpga_ddr_low UIO was not created"
     validate_uio "$my_ip_sysfs" "MY_IP" "$MY_IP_BASE" 0x400000 "MY_IP"
-    validate_uio "$ddr_sysfs" "fpga_ddr_low" "$DDR_BASE" "$DDR_SIZE" "FPGA low DDR"
-    write_env_file "$my_ip_sysfs" "$ddr_sysfs"
+    write_env_file "$my_ip_sysfs"
 
-    printf '[OVERLAY][READY] FPGA_VPU_UIO=/dev/%s FPGA_DDR_UIO=/dev/%s\n' \
-        "$(basename "$my_ip_sysfs")" "$(basename "$ddr_sysfs")"
+    printf '[OVERLAY][READY] MY_IP verified FPGA_VPU_UIO=/dev/%s; host validates existing KR260 ddr_high\n' \
+        "$(basename "$my_ip_sysfs")"
 }
 
 show_status() {
-    local my_ip_sysfs ddr_sysfs
+    local my_ip_sysfs
 
     require_root
-    validate_low_ddr_not_system_ram
     my_ip_sysfs=$(find_unique_uio_resource "MY_IP" "$MY_IP_BASE") || die "exact MY_IP UIO at 0xa0000000 is absent"
-    ddr_sysfs=$(find_unique_uio_resource "fpga_ddr_low" "$DDR_BASE") || die "exact fpga_ddr_low UIO at 0x70000000 is absent"
     validate_uio "$my_ip_sysfs" "MY_IP" "$MY_IP_BASE" 0x400000 "MY_IP"
-    validate_uio "$ddr_sysfs" "fpga_ddr_low" "$DDR_BASE" "$DDR_SIZE" "FPGA low DDR"
-    write_env_file "$my_ip_sysfs" "$ddr_sysfs"
+    write_env_file "$my_ip_sysfs"
 }
 
 remove_overlay() {
@@ -312,7 +246,7 @@ run_command() {
     [ "$#" -gt 0 ] || die "run requires a command after '--'"
     # shellcheck disable=SC1090
     source "$ENV_FILE"
-    exec env FPGA_VPU_UIO="$FPGA_VPU_UIO" FPGA_DDR_UIO="$FPGA_DDR_UIO" "$@"
+    exec env -u FPGA_DDR_UIO FPGA_VPU_UIO="$FPGA_VPU_UIO" "$@"
 }
 
 usage() {
@@ -323,9 +257,10 @@ Usage:
   sudo ./overlay_procedure.sh run -- COMMAND [ARG ...]
   sudo ./overlay_procedure.sh remove
 
-The default action is apply.  The run action applies/verifies the overlay and
-executes COMMAND with FPGA_VPU_UIO and FPGA_DDR_UIO pinned to the verified UIO
-devices.  This avoids ambiguity with the legacy ddr_high UIO at 0x800000000.
+The default action is apply. This script applies/verifies MY_IP only.
+The run action pins FPGA_VPU_UIO and removes inherited FPGA_DDR_UIO.
+The host discovers and validates the existing KR260 ddr_high resource.
+This script creates no DDR overlay or reservation.
 EOF
 }
 

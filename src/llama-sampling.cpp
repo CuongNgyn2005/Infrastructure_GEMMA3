@@ -2685,10 +2685,11 @@ void llama_perf_sampler_print(const struct llama_sampler * chain) {
             const double service_tokens_per_second = service_us > 0 ?
                 (double) fpga_perf.decode_tokens * 1000000.0 / (double) service_us : 0.0;
             printf("%-28s = %10.2f tokens/s\n", "IP-only compute speed", ip_only_tokens_per_second);
-            printf("%-28s = %10.2f tokens/s\n", "IP + DMA speed", service_tokens_per_second);
+            printf("%-28s = %10.2f ms/token\n", "IP-only compute time", 1000.0 / ip_only_tokens_per_second);
+            printf("%-28s = %10.2f tokens/s\n", "IP + non-overlapped DMA", service_tokens_per_second);
         } else {
             printf("%-28s = not measured\n", "IP-only compute speed");
-            printf("%-28s = not measured\n", "IP + DMA speed");
+            printf("%-28s = not measured\n", "IP + non-overlapped DMA");
         }
 
         printf("\n[CPU Result Processing]\n");

@@ -5034,6 +5034,107 @@ static int64_t ddr_read_spu_q16_row(uint32_t off, uint16_t * row_id) {
     return (int64_t) accum_u;
 }
 
+// IP compute timing. A dedicated polling thread cost 1.8% decode speed, so the main thread
+// times a few jobs per tile geometry instead: START to the last SPU_OUT row written. The IP
+// works from its own BRAM, so jobs that are not sampled reuse the time of their geometry.
+static constexpr long long IP_TIMER_FIRST_SAMPLES = 8;
+static constexpr long long IP_TIMER_SAMPLE_EVERY  = 512;
+static constexpr long long IP_TIMER_MAX_WAIT_NS   = 10000000LL;
+
+struct fpga_ip_timer_entry_t {
+    int       rows, group_blocks;
+    bool      p3;
+    long long jobs, samples;
+    long long min_ns, max_ns, sum_ns;
+};
+static std::array<fpga_ip_timer_entry_t, 64> g_ip_timer       = {};
+static size_t                                g_ip_timer_count = 0;
+static bool                                  g_ip_timer_valid = true;
+static long long                             g_ip_timer_carry_ns = 0;  // sub-microsecond remainder
+
+static long long monotonic_now_ns(void) {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000000000LL + (long long) ts.tv_nsec;
+}
+
+static void fpga_ip_timer_reset(void) {
+    g_ip_timer          = {};
+    g_ip_timer_count    = 0;
+    g_ip_timer_valid    = true;
+    g_ip_timer_carry_ns = 0;
+}
+
+static fpga_ip_timer_entry_t * fpga_ip_timer_entry(const fpga_tile_job_t & job) {
+    for (size_t i = 0; i < g_ip_timer_count; ++i) {
+        fpga_ip_timer_entry_t & e = g_ip_timer[i];
+        if (e.rows == job.rows && e.group_blocks == job.group_blocks && e.p3 == job.p3_split_scale) {
+            return &e;
+        }
+    }
+    if (g_ip_timer_count == g_ip_timer.size()) {
+        return nullptr;
+    }
+    fpga_ip_timer_entry_t & e = g_ip_timer[g_ip_timer_count++];
+    e.rows         = job.rows;
+    e.group_blocks = job.group_blocks;
+    e.p3           = job.p3_split_scale;
+    return &e;
+}
+
+// Call right after START. Read-only: the drain path still owns every completion and error check,
+// so a failed sample only marks the timing as unavailable.
+static void fpga_ip_timer_observe(fpga_tile_job_t & job, long long start_ns) {
+    job.ip_compute_us = 0;
+    if (!g_ip_timer_valid) {
+        return;
+    }
+    fpga_ip_timer_entry_t * e = fpga_ip_timer_entry(job);
+    if (!e) {
+        g_ip_timer_valid = false;
+        LOGE("IP timer table full; IP compute time is reported as unavailable");
+        return;
+    }
+    if (e->jobs < IP_TIMER_FIRST_SAMPLES || e->jobs % IP_TIMER_SAMPLE_EVERY == 0) {
+        long long elapsed = 0;
+        bool      done    = false;
+        while (!done && elapsed <= IP_TIMER_MAX_WAIT_NS) {
+            done    = vpu_rd32(REG_SPU_STREAM_OUT) - job.spu_stream_out_before >= (uint32_t) job.rows;
+            elapsed = monotonic_now_ns() - start_ns;
+        }
+        if (!done) {
+            g_ip_timer_valid = false;
+            LOGE("IP timer sample timed out job=%u; IP compute time is reported as unavailable", job.job_id);
+            return;
+        }
+        // The minimum rejects samples stretched by preemption of this thread.
+        e->min_ns = e->samples == 0 ? elapsed : std::min(e->min_ns, elapsed);
+        e->max_ns = std::max(e->max_ns, elapsed);
+        e->sum_ns += elapsed;
+        ++e->samples;
+    }
+    ++e->jobs;
+    g_ip_timer_carry_ns += e->min_ns;
+    job.ip_compute_us = g_ip_timer_carry_ns / 1000;
+    g_ip_timer_carry_ns %= 1000;
+}
+
+static void fpga_ip_timer_log(void) {
+    for (size_t i = 0; i < g_ip_timer_count; ++i) {
+        const fpga_ip_timer_entry_t & e = g_ip_timer[i];
+        if (e.samples == 0) {
+            continue;
+        }
+        const double macs = (double) e.rows * e.group_blocks * VPU_QK8_0;
+        fpga_log_line(true, "IP_COMPUTE", true,
+                      "valid=%d rows=%d blocks=%d p3=%d jobs=%lld samples=%lld min_us=%.3f avg_us=%.3f max_us=%.3f "
+                      "gmac_per_s=%.2f",
+                      g_ip_timer_valid ? 1 : 0, e.rows, e.group_blocks, e.p3 ? 1 : 0, e.jobs, e.samples,
+                      e.min_ns / 1000.0, (double) e.sum_ns / (double) e.samples / 1000.0, e.max_ns / 1000.0,
+                      macs / (double) e.min_ns);
+    }
+}
+
 static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t * totals) {
     if (!fpga_p2_residency_job_still_valid(job)) {
         LOGE("P2_RESIDENCY_POST_SELECTION_FAIL job=%u tile=%u action=no_start_no_cpu_fallback", job.job_id,
@@ -5152,9 +5253,11 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
 
     vpu_write_tile_descriptor(job, FPGA_SLOT_COMPUTING, FPGA_SLOT_FREE, 0x00000101U);
     mmio_fence();
+    const long long ip_start_ns = monotonic_now_ns();
     vpu_wr32(REG_CTRL, CTRL_START);
     mmio_fence();
     job.event_launch_us = monotonic_now_us();
+    fpga_ip_timer_observe(job, ip_start_ns);
     if (totals && job.handoff_prev_output_ready_us > 0 && job.event_launch_us >= job.handoff_prev_output_ready_us) {
         totals->scheduler_output_to_launch_us += job.event_launch_us - job.handoff_prev_output_ready_us;
         totals->scheduler_handoffs++;
@@ -5193,7 +5296,6 @@ static bool fpga_wait_and_drain_q8_tile_job(fpga_tile_job_t &     job,
             job.job_id, job.bank, attempt, vpu_status, vpu_rd32(REG_PROGRESS));
         return false;
     }
-    job.ip_compute_us = 0;  // no independent IP timer; reports print nan
     if (!vpu_verify_done_job(job, vpu_status)) {
         return false;
     }
@@ -6200,6 +6302,7 @@ int fpga_init(void) {
     g_summary_detail_decode_tokens = 0;
     g_summary_detail_after_error = false;
     g_fpga_perf_decode = {};
+    fpga_ip_timer_reset();
     g_p2_pack_workers_active = 1;
     g_p2_pack_parallel_jobs = 0;
     g_p2_pack_parallel_bytes = 0;
@@ -6669,6 +6772,7 @@ void fpga_cleanup(void) {
         g_p2_weight_prefetch_skip_geometry, g_p2_weight_prefetch_restarts,
         g_p2_weight_prefetch_hook_reads, g_p2_weight_prefetch_late_reads,
         g_p2_weight_prefetch_partial_reads);
+    fpga_ip_timer_log();
     fpga_log_line(true, "VOCAB_TAIL", true, "decode_tokens=%lld total_us=%lld avg_us=%lld", g_vocab_tail_tokens,
                   g_vocab_tail_us, g_vocab_tail_tokens > 0 ? g_vocab_tail_us / g_vocab_tail_tokens : 0LL);
     long long helper_spin_takes = 0, helper_sleep_takes = 0;
@@ -6788,9 +6892,10 @@ extern "C" int fpga_perf_decode_get(fpga_perf_decode_data * data) {
     }
 
     *data = g_fpga_perf_decode;
-    // There is no independent IP compute timer.
-    data->ip_compute_timing_valid = 0;
-    data->ip_compute_us = -1;
+    data->ip_compute_timing_valid = g_ip_timer_valid && data->ip_compute_us > 0 ? 1 : 0;
+    if (!data->ip_compute_timing_valid) {
+        data->ip_compute_us = -1;
+    }
     data->run_fpga_gemvs = g_fpga_count;
     data->run_q8_unavailable_cpu_fallbacks = g_q8_unavailable_cpu_fallback_calls.load(std::memory_order_relaxed);
     data->run_rejects = g_reject_count;
@@ -7114,7 +7219,7 @@ static bool fpga_token_timing_emit(int next_graph_seq,
     {
         report.timing_enabled = true;
         report.bottleneck_summary_enabled = true;
-        report.compute_watch_enabled = false;
+        report.compute_watch_enabled = g_ip_timer_valid;
         report.sampled_detail = sampled_detail;
         report.force_flush = force_flush;
         report.next_graph_seq = next_graph_seq;

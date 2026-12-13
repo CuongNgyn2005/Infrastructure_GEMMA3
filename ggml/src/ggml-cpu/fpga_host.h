@@ -9,17 +9,17 @@ extern "C" {
 struct ggml_tensor;
 
 // Decode-only host-observed FPGA timings. DMA stages exclude CPU result
-// reading/conversion/accumulation, which is recorded separately. Compute is
-// launch-to-observed-completion time, not an FPGA hardware cycle counter.
+// reading/conversion/accumulation, which is recorded separately. Compute is START to the
+// last result row, sampled per tile geometry and applied to every job of that geometry;
+// it is not an FPGA hardware cycle counter.
 struct fpga_perf_decode_data {
     int64_t decode_tokens;
     int64_t decode_wall_us;
     int64_t fpga_matmuls;
     int64_t vpu_runs;
-    int64_t ip_compute_us; // always -1: the host has no independent IP compute timer.
-    // Always 0; consumers must not report IP compute time.
+    int64_t ip_compute_us; // -1 when ip_compute_timing_valid is 0.
     int ip_compute_timing_valid;
-    int64_t h2ip_dma_us;
+    int64_t h2ip_dma_us;   // excludes WEIGHT prefetch, which overlaps IP compute.
     int64_t ip2host_dma_us;
     int64_t host_result_us;
     int64_t preparation_us;
