@@ -465,6 +465,7 @@ typedef struct {
     bool                              weight_bank_reused;  // valid within one weight-tile column loop
     bool                              weight_prefetched;
     bool                              act_bank_reused;
+    bool                              act_staged;  // activation already written to ACT_BASE
     bool                              p3_split_scale;
     size_t                            scratch_bytes;
     const block_q8_0_t *              p3_act_group;
@@ -757,6 +758,7 @@ static long long g_p2_weight_prefetch_partial_reads = 0;
 static long long g_zdma_lean_setup_desc             = 0;
 static bool      g_p2_cycle_phases_enabled          = false;
 static long long g_p2_cycle_count                   = 0;
+enum { P2HW_ADMIT, P2HW_STORE, P2HW_STAGE_ACT, P2HW_COUNT };
 enum { P2CP_PRE, P2CP_DRAIN, P2CP_RELEASE, P2CP_ACT, P2CP_SUBMIT, P2CP_ADMIT, P2CP_PREFETCH, P2CP_TAIL, P2CP_STORE, P2CP_TOTAL, P2CP_COUNT };
 static long long g_p2_cycle_us[P2CP_COUNT]             = {};
 static long long g_p2_pack_offload_jobs                = 0;
@@ -919,6 +921,10 @@ typedef struct {
     bool                  started  = false; // check passed and chunked reading began
     int                   next_row = 0;
     long long             read_us  = 0;
+    // Scheduler work run in P2HW_* order: ADMIT before the result read, the rest after it.
+    bool (*host_work)(void * context, int step) = nullptr;
+    void *                host_context = nullptr;
+    int                   host_step    = 0;
 } fpga_p2_prefetch_read_ctx_t;
 
 static void fpga_p2_init_breadcrumb(const char * fmt, ...);
@@ -2276,12 +2282,7 @@ static void vpu_write_tile_descriptor(const fpga_tile_job_t & job,
     vpu_wr32(REG_DESC_FLAGS, flags);
 }
 
-static void fpga_p2_post_spu_descriptor_write_word(uint32_t off, uint32_t value) {
-    vpu_wr32(off, value);
-    mmio_fence();
-}
-
-// The final FREE/FREE commit before a pending host read fences each word and reads it back.
+// The final FREE/FREE commit before a pending host read is fenced and read back.
 static bool fpga_write_post_spu_descriptor(const fpga_tile_job_t & job,
                                            fpga_slot_state_t       input_state,
                                            fpga_slot_state_t       output_state,
@@ -2292,21 +2293,12 @@ static bool fpga_write_post_spu_descriptor(const fpga_tile_job_t & job,
     if (!g_vpu_descriptor_supported) {
         return true;
     }
+    vpu_write_tile_descriptor(job, input_state, output_state, flags);
     if (!(final_free_free && force_readback)) {
-        vpu_write_tile_descriptor(job, input_state, output_state, flags);
         return true;
     }
 
     const uint32_t slot_state = fpga_slot_state_word(job.bank, input_state, output_state);
-    fpga_p2_post_spu_descriptor_write_word(REG_JOB_ID, job.job_id);
-    fpga_p2_post_spu_descriptor_write_word(REG_SLOT_STATE, slot_state);
-    fpga_p2_post_spu_descriptor_write_word(REG_TENSOR_ID, job.tensor_id);
-    fpga_p2_post_spu_descriptor_write_word(REG_ROW0, (uint32_t) job.row0);
-    fpga_p2_post_spu_descriptor_write_word(REG_K_BLOCK0, (uint32_t) job.k_block0);
-    fpga_p2_post_spu_descriptor_write_word(REG_GROUP_BLOCKS, (uint32_t) job.group_blocks);
-    fpga_p2_post_spu_descriptor_write_word(REG_TOKEN_ID, (uint32_t) g_current_seq_pos);
-    fpga_p2_post_spu_descriptor_write_word(REG_DESC_FLAGS, flags);
-
     mmio_fence();
     const fpga_p2_descriptor_words_t actual = {
         vpu_rd32(REG_BANK),      vpu_rd32(REG_BANK_STAT),  vpu_rd32(REG_JOB_ID),   vpu_rd32(REG_SLOT_STATE),
@@ -3249,7 +3241,7 @@ static bool fpga_p2_dma_pipeline_slot_ranges(uint32_t weight_src_off,
            range_fits(scale_src_off, scale_bytes, scale_slot_base, scale_slot_base + P2_PIPELINE_SCALE_SLOT_BYTES);
 }
 
-// ACT_BASE is shared by both banks: write it only after the previous job has drained.
+// ACT_BASE is shared by both banks: write it only after the previous ACT DMA has completed.
 static bool fpga_p2_dma_pipeline_prepare_activation(fpga_tile_job_t & job, fpga_stage_totals_t * totals) {
     if (!job.act_group || job.group_blocks <= 0 || job.group_beats <= 0 ||
         !range_fits(ACT_BASE, job.act_bytes, ACT_BASE, ACT_END) || !ddr_range_fits(ACT_BASE, job.act_bytes)) {
@@ -5525,11 +5517,21 @@ static bool fpga_accumulate_pl_scaled_q8_tile_job(fpga_tile_job_t & job,
     return fpga_p2_result_read_publish(job, totals, now_us() - result0, release_after_read);
 }
 
+static bool fpga_p2_prefetch_host_step(fpga_p2_prefetch_read_ctx_t & ctx) {
+    return ctx.host_work(ctx.host_context, ctx.host_step++);
+}
+
+// One bounded piece of host work per DMA poll.
 static bool fpga_p2_prefetch_read_poll_chunked(void * context, long long elapsed_us) {
     (void) elapsed_us;
     auto * const ctx = static_cast<fpga_p2_prefetch_read_ctx_t *>(context);
-    if (!ctx || !ctx->job || !ctx->accum) return false;
-    if (ctx->done) return ctx->ok;
+    if (!ctx) return false;
+    if (ctx->host_work && ctx->host_step == P2HW_ADMIT) return fpga_p2_prefetch_host_step(*ctx);
+    if (!ctx->job || ctx->done) {
+        if (!ctx->ok) return false;
+        return !ctx->host_work || ctx->host_step >= P2HW_COUNT || fpga_p2_prefetch_host_step(*ctx);
+    }
+    if (!ctx->accum) return false;
     if (!ctx->started) {
         ctx->started  = true;
         ctx->next_row = 0;
@@ -5601,7 +5603,7 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
     const long long t0 = now_us();
     const bool dma_ok = fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.weight_src_off,
                                       LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE, job.weight_bytes, "PREFETCH_W",
-                                      (read_ctx && read_ctx->job) ? &hook : nullptr);
+                                      (read_ctx && (read_ctx->job || read_ctx->host_work)) ? &hook : nullptr);
     const long long dt = now_us() - t0;
     vpu_select_banks(run_bank, run_bank);
     const uint32_t rb_post = vpu_rd32(REG_BANK);
@@ -5815,6 +5817,34 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                 prepared.act_bank_reused = reuse_act && act_bank_valid[bank];
                 prepared.p3_scratch_valid = p3_scratch_valid;
 
+                // Work the prefetch DMA wait can hide: admit the tile after ready, store a finished
+                // row range, stage ready's activation (this job's ACT DMA is already done).
+                const auto host_work = [&](int step) {
+                    const bool have_ready = ready.valid && !ready.consumed;
+                    if (step == P2HW_ADMIT) {
+                        return !have_ready || admit_next_tile(ready.job);
+                    }
+                    if (step == P2HW_STORE) {
+                        if (running && running->row0 != row0) {
+                            store_rows(running->row0, running->rows);
+                            accum.assign((size_t) (m * rows), 0.0f);
+                        }
+                        return true;
+                    }
+                    if (!have_ready || (reuse_act && act_bank_valid[ready.job.bank & 1])) {
+                        return true;
+                    }
+                    ready.job.act_staged = fpga_p2_dma_pipeline_prepare_activation(ready.job, totals);
+                    return ready.job.act_staged;
+                };
+                const auto attach_host_work = [&](fpga_p2_prefetch_read_ctx_t & ctx) {
+                    ctx.host_work = [](void * context, int step) {
+                        return (*static_cast<decltype(host_work) *>(context))(step);
+                    };
+                    ctx.host_context = const_cast<void *>(static_cast<const void *>(&host_work));
+                };
+                const bool stage_act = pipeline_prepared && !prepared.act_staged && !prepared.act_bank_reused;
+
                 // Consumed B is finalized; C may pack into A's old input slot
                 // while A drains to disjoint SPU output. Keep C metadata in lookahead.
                 const bool admission_attempted_early = !weight_prefetch && pipeline_prepared && running != nullptr;
@@ -5855,7 +5885,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     }
                     prepared.handoff_prev_output_ready_us = running->event_spu_finality_us;
                     prepared.handoff_prev_retire_us = running->event_retire_us;
-                    if (pipeline_prepared && !fpga_p2_dma_pipeline_prepare_activation(prepared, totals)) {
+                    if (stage_act && !fpga_p2_dma_pipeline_prepare_activation(prepared, totals)) {
                         return false;
                     }
                     if (!weight_prefetch && !admission_attempted_early && !admit_next_tile(prepared)) {
@@ -5870,6 +5900,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     p2_cycle_mark(P2CP_SUBMIT, &cp_last);
                     if (weight_prefetch) {
                         fpga_p2_prefetch_read_ctx_t read_ctx = { running, &accum, totals, false, true };
+                        attach_host_work(read_ctx);
                         if (!lookahead.valid && !(ready.valid && !ready.consumed)) {
                             if (!admit_next_tile(prepared)) { fpga_p2_dma_pipeline_invalidate(&lookahead); return false; }
                             if (lookahead.valid) ++g_p2_weight_prefetch_restarts;
@@ -5878,7 +5909,6 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                             fpga_p2_dma_pipeline_invalidate(&lookahead); return false;
                         }
                         const bool have_ready = ready.valid && !ready.consumed;
-                        if (have_ready && !admit_next_tile(ready.job)) { fpga_p2_dma_pipeline_invalidate(&lookahead); return false; }
                         p2_cycle_mark(P2CP_ADMIT, &cp_last);
                         if (have_ready) {
                             if (ready.job.group_beats == prepared.group_beats) {
@@ -5886,6 +5916,11 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                             } else {
                                 ++g_p2_weight_prefetch_skip_geometry;
                             }
+                        }
+                        // Whatever the DMA wait did not cover runs here, in the same order.
+                        if (read_ctx.host_step == P2HW_ADMIT && !fpga_p2_prefetch_host_step(read_ctx)) {
+                            fpga_p2_dma_pipeline_invalidate(&lookahead);
+                            return false;
                         }
                         p2_cycle_mark(P2CP_PREFETCH, &cp_last);
                         if (!read_ctx.done) {
@@ -5904,9 +5939,8 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                             ++totals->result_overlap_jobs;
                             totals->result_overlap_host_us += running->host_result_us;
                         }
-                        if (running->row0 != row0) {
-                            store_rows(running->row0, running->rows);
-                            accum.assign((size_t) (m * rows), 0.0f);
+                        if (read_ctx.host_step == P2HW_STORE && !fpga_p2_prefetch_host_step(read_ctx)) {
+                            return false;
                         }
                         p2_cycle_mark(P2CP_STORE, &cp_last);
                         if (cp_top) { g_p2_cycle_us[P2CP_TOTAL] += now_us() - cp_top; ++g_p2_cycle_count; }
@@ -5935,7 +5969,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     }
                     running = &prepared;
                 } else {
-                    if (pipeline_prepared && !fpga_p2_dma_pipeline_prepare_activation(prepared, totals)) {
+                    if (stage_act && !fpga_p2_dma_pipeline_prepare_activation(prepared, totals)) {
                         return false;
                     }
                     if (!admit_next_tile(prepared)) {
@@ -5948,6 +5982,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     }
                     if (weight_prefetch) {
                         fpga_p2_prefetch_read_ctx_t read_ctx = { nullptr, &accum, totals, false, true };
+                        attach_host_work(read_ctx);
                         if (!lookahead.valid && !(ready.valid && !ready.consumed)) {
                             if (!admit_next_tile(prepared)) { fpga_p2_dma_pipeline_invalidate(&lookahead); return false; }
                             if (lookahead.valid) ++g_p2_weight_prefetch_restarts;
@@ -5956,13 +5991,17 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                             fpga_p2_dma_pipeline_invalidate(&lookahead); return false;
                         }
                         const bool have_ready = ready.valid && !ready.consumed;
-                        if (have_ready && !admit_next_tile(ready.job)) { fpga_p2_dma_pipeline_invalidate(&lookahead); return false; }
                         if (have_ready) {
                             if (ready.job.group_beats == prepared.group_beats) {
                                 if (!fpga_p2_weight_prefetch_dma(ready, prepared, &read_ctx)) { fpga_p2_dma_pipeline_invalidate(&lookahead); return false; }
                             } else {
                                 ++g_p2_weight_prefetch_skip_geometry;
                             }
+                        }
+                        // Whatever the DMA wait did not cover runs here, in the same order.
+                        if (read_ctx.host_step == P2HW_ADMIT && !fpga_p2_prefetch_host_step(read_ctx)) {
+                            fpga_p2_dma_pipeline_invalidate(&lookahead);
+                            return false;
                         }
                     } else {
                         if (lookahead.valid && !fpga_p2_dma_pipeline_finalize(lookahead)) {
