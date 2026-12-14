@@ -6261,6 +6261,204 @@ static double fpga_mem_probe_gbps(volatile uint8_t * region, size_t bytes, int k
 }
 #endif
 
+// ZDMA channel 1 is used by this probe only, never by a matmul.
+#define DMA1_BASE_PHYS 0x00000000fd510000LL
+static constexpr uint32_t FPGA_BW_CTRL0_NORMAL    = 0x00000080;  // same value as fpga_dma_init()
+static constexpr uint32_t FPGA_BW_CTRL0_READ_ONLY = 0x000000A0;  // plus XZDMA_CTRL0_RDONLY_MASK
+static constexpr int      FPGA_BW_DUAL_REPS       = 512;         // per channel, about 28 ms at 4.8 GB/s
+
+struct fpga_bw_channel_t {
+    volatile dma_ctrl * regs;
+    uint64_t            src, dst;
+};
+
+// Returns nullptr when channel 1 is mapped and idle, else the reason. Nothing is written here.
+static const char * fpga_bw_open_dma1(volatile dma_ctrl ** regs, int * fd) {
+    std::string dev, name, uio;
+    size_t      bytes  = 0;
+    uint64_t    offset = 0;
+    if (!find_uio_device_by_addr(DMA1_BASE_PHYS, "dma-controller", &dev, &bytes, &name) || bytes != DMA_MMAP_SIZE ||
+        !uio_name_from_dev_path(dev, &uio) || !parse_uio_map_offset(uio, &offset) || offset != 0U) {
+        return "dma1_uio_not_found";
+    }
+    *fd = open(dev.c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
+    if (*fd < 0) {
+        return "dma1_open_failed";
+    }
+    if (flock(*fd, LOCK_EX | LOCK_NB) != 0) {
+        return "dma1_locked_by_other_process";
+    }
+    void * map = mmap(nullptr, DMA_MMAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, *fd, 0);
+    if (map == MAP_FAILED) {
+        return "dma1_mmap_failed";
+    }
+    *regs = static_cast<volatile dma_ctrl *>(map);
+    return ((*regs)->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U ? "dma1_already_enabled" : nullptr;
+}
+
+// Same transfer settings as fpga_dma_init(), with all interrupts disabled. fpga_bw_launch() writes the
+// descriptors and clears TOTAL_BYTE before every transfer.
+static void fpga_bw_init_dma1(volatile dma_ctrl * c) {
+    c->ZDMA_ERR_CTRL        = 0x00000001;
+    c->ZDMA_CH_ISR          = ZDMA_ISR_CLEAR_ALL;
+    c->ZDMA_CH_IDS          = 0x00000FFF;
+    c->ZDMA_CH_CTRL0        = FPGA_BW_CTRL0_NORMAL;
+    c->ZDMA_CH_CTRL1        = 0x000003FF;
+    c->ZDMA_CH_FCI          = 0x00000000;
+    c->ZDMA_CH_DATA_ATTR    = ZDMA_DATA_ATTR_AXCACHE;
+    c->ZDMA_CH_DSCR_ATTR    = 0x00000000;
+    c->ZDMA_CH_RATE_CTRL    = 0x00000000;
+    c->ZDMA_CH_IRQ_SRC_ACCT = 0x00000000;
+    c->ZDMA_CH_IRQ_DST_ACCT = 0x00000000;
+    mmio_fence();
+}
+
+static bool fpga_bw_launch(const fpga_bw_channel_t & ch, uint32_t bytes) {
+    volatile dma_ctrl * c     = ch.regs;
+    const uint32_t      total = c->ZDMA_CH_TOTAL_BYTE;
+    if (total != 0U) {
+        c->ZDMA_CH_TOTAL_BYTE = total;
+    }
+    c->ZDMA_CH_ISR = ZDMA_ISR_CLEAR_ALL;
+    mmio_fence();
+    const long long t0 = monotonic_now_us();
+    while ((c->ZDMA_CH_ISR & (ZDMA_ISR_DMA_DONE | ZDMA_ISR_ERROR_MASK)) != 0U) {
+        if (monotonic_now_us() - t0 > g_dma_timeout_us) {
+            return false;
+        }
+    }
+    zdma_set_addr(&c->ZDMA_CH_SRC_DSCR_WORD0, &c->ZDMA_CH_SRC_DSCR_WORD1, ch.src);
+    c->ZDMA_CH_SRC_DSCR_WORD2 = bytes;
+    c->ZDMA_CH_SRC_DSCR_WORD3 = 0U;
+    zdma_set_addr(&c->ZDMA_CH_DST_DSCR_WORD0, &c->ZDMA_CH_DST_DSCR_WORD1, ch.dst);
+    c->ZDMA_CH_DST_DSCR_WORD2 = bytes;
+    c->ZDMA_CH_DST_DSCR_WORD3 = 0U;
+    mmio_fence();
+    c->ZDMA_CH_CTRL2 = ZDMA_CTRL2_START;
+    mmio_fence();
+    return true;
+}
+
+// Runs FPGA_BW_DUAL_REPS transfers on each channel at once. Returns the summed GB/s, or 0 on failure.
+// On return every channel is idle and back in normal mode.
+static double fpga_bw_run(const fpga_bw_channel_t * ch, int count, uint32_t bytes, uint32_t ctrl0) {
+    int  left[2] = { FPGA_BW_DUAL_REPS, FPGA_BW_DUAL_REPS };
+    bool ok      = true;
+    for (int i = 0; i < count; ++i) {
+        ch[i].regs->ZDMA_CH_CTRL0 = ctrl0;
+    }
+    mmio_fence();
+    const long long t0 = monotonic_now_us();
+    for (int i = 0; i < count && ok; ++i) {
+        ok = fpga_bw_launch(ch[i], bytes);
+    }
+    for (int active = count; ok && active > 0;) {
+        for (int i = 0; i < count && ok; ++i) {
+            if (left[i] == 0) {
+                continue;
+            }
+            const uint32_t ctrl2 = ch[i].regs->ZDMA_CH_CTRL2;
+            const uint32_t isr   = ch[i].regs->ZDMA_CH_ISR;
+            if ((isr & ZDMA_ISR_ERROR_MASK) != 0U || monotonic_now_us() - t0 > g_dma_timeout_us) {
+                LOGE("BW_DUAL channel=%d isr=0x%08x ctrl2=0x%08x left=%d", ch[i].regs == g_dma ? 0 : 1, isr, ctrl2,
+                     left[i]);
+                ok = false;
+            } else if ((isr & ZDMA_ISR_DMA_DONE) != 0U && (ctrl2 & ZDMA_CTRL2_EN) == 0U) {
+                if (--left[i] == 0) {
+                    --active;
+                } else {
+                    ok = fpga_bw_launch(ch[i], bytes);
+                }
+            }
+        }
+    }
+    const long long us = monotonic_now_us() - t0;
+    // There is no safe ZDMA abort: a channel that stays enabled still owns the staging slots.
+    const long long drain = monotonic_now_us();
+    for (int i = 0; i < count; ++i) {
+        while ((ch[i].regs->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U) {
+            if (monotonic_now_us() - drain > g_dma_timeout_us) {
+                fpga_fatal("BW_DUAL: ZDMA EN remained set; refusing to reuse the staging slots");
+            }
+        }
+        ch[i].regs->ZDMA_CH_CTRL0 = FPGA_BW_CTRL0_NORMAL;
+        mmio_fence();
+        if (ch[i].regs->ZDMA_CH_CTRL0 != FPGA_BW_CTRL0_NORMAL) {
+            fpga_fatal("BW_DUAL: ZDMA CTRL0 did not return to normal mode");
+        }
+    }
+    return ok && us > 0 ? (double) bytes * FPGA_BW_DUAL_REPS * count / (double) us / 1000.0 : 0.0;
+}
+
+// Four disjoint 256 KiB quarters of the two WEIGHT staging slots: src0, src1, dst0, dst1.
+static const char * fpga_bw_measure_dual(volatile dma_ctrl * dma1, fpga_bw_dual_t * out) {
+    const uint32_t bytes = P2_PIPELINE_WEIGHT_SLOT_BYTES / 2U;
+    static_assert(P2_PIPELINE_WEIGHT_SLOT_BYTES / 2U <= FPGA_DEFAULT_ZDMA_MAX_TRANSFER_BYTES,
+                  "dual probe transfer exceeds the per-descriptor ZDMA cap");
+    const uint64_t          src   = DDR_BASE_PHYS + WEIGHT_BASE;
+    const uint64_t          dst   = src + P2_PIPELINE_WEIGHT_SLOT_BYTES;
+    const fpga_bw_channel_t ch[2] = { { g_dma, src, dst }, { dma1, src + bytes, dst + bytes } };
+    volatile uint64_t *     mem   = reinterpret_cast<volatile uint64_t *>(
+        ddr_ptr(WEIGHT_BASE, (size_t) P2_PIPELINE_WEIGHT_SLOT_BYTES * P2_PIPELINE_WEIGHT_SLOT_COUNT));
+    const size_t words = P2_PIPELINE_WEIGHT_SLOT_BYTES / sizeof(uint64_t);
+    for (size_t i = 0; i < words; ++i) {
+        mem[i]         = (i + 1U) * 0x9E3779B97F4A7C15ULL;
+        mem[words + i] = 0U;
+    }
+    mmio_fence();
+
+    for (int c = 0; c < 2; ++c) {
+        out->read_gbps[c] = fpga_bw_run(&ch[c], 1, bytes, FPGA_BW_CTRL0_READ_ONLY);
+    }
+    const bool apm      = fpga_bw_probe_begin();
+    out->read_gbps[2]   = fpga_bw_run(ch, 2, bytes, FPGA_BW_CTRL0_READ_ONLY);
+    out->ddr_read_bytes = apm ? fpga_bw_probe_end() : 0.0;
+    out->expected_bytes = 2.0 * FPGA_BW_DUAL_REPS * bytes;
+    for (int c = 0; c < 2; ++c) {
+        out->copy_gbps[c] = fpga_bw_run(&ch[c], 1, bytes, FPGA_BW_CTRL0_NORMAL);
+    }
+    for (size_t i = 0; i < words; ++i) {
+        mem[words + i] = 0U;
+    }
+    mmio_fence();
+    out->copy_gbps[2] = fpga_bw_run(ch, 2, bytes, FPGA_BW_CTRL0_NORMAL);
+    mmio_fence();
+    for (int i = 0; i < 3; ++i) {
+        if (out->read_gbps[i] <= 0.0 || out->copy_gbps[i] <= 0.0) {
+            return "transfer_failed";
+        }
+    }
+    for (size_t i = 0; i < words; ++i) {
+        if (mem[words + i] != (i + 1U) * 0x9E3779B97F4A7C15ULL) {
+            return "copied_data_mismatch";
+        }
+    }
+    return nullptr;
+}
+
+static void fpga_bandwidth_dual_probe(void) {
+    volatile dma_ctrl * dma1   = nullptr;
+    int                 fd     = -1;
+    fpga_bw_dual_t      result = {};
+    result.note = fpga_bw_open_dma1(&dma1, &fd);
+    if (!result.note) {
+        if (!zdma_wait_channel_disabled("BW_DUAL", "before_probe")) {
+            fpga_fatal("BW_DUAL: channel 0 is not idle");
+        }
+        fpga_bw_init_dma1(dma1);
+        result.note = fpga_bw_measure_dual(dma1, &result);
+        dma1->ZDMA_CH_ISR = ZDMA_ISR_CLEAR_ALL;
+        mmio_fence();
+    }
+    if (dma1) {
+        munmap(const_cast<dma_ctrl *>(dma1), DMA_MMAP_SIZE);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    fpga_bw_set_dual_probe(result);
+}
+
 // FPGA_BW_REPORT only: copies WEIGHT staging slot 0 to slot 1 to time ZDMA without the IP port.
 // Runs before any job; every job rewrites its full payload before a slot is read again.
 static void fpga_bandwidth_start(void) {
@@ -6284,6 +6482,7 @@ static void fpga_bandwidth_start(void) {
     }
     const long long us = monotonic_now_us() - t0;
     fpga_bw_set_dma_probe(us > 0 ? (double) bytes * REPS / (double) us / 1000.0 : 0.0);
+    fpga_bandwidth_dual_probe();
 }
 
 int fpga_init(void) {

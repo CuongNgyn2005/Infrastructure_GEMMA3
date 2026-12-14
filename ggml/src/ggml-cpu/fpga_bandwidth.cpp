@@ -92,6 +92,8 @@ bool                     g_window_open = false;
 long long                g_dropped_windows = 0;
 std::string              g_apm_note;
 double                   g_dma_probe_gbps = 0.0;
+fpga_bw_dual_t           g_dual;
+bool                     g_dual_set = false;
 std::vector<bw_totals_t> g_groups;
 
 void barrier() {
@@ -200,6 +202,30 @@ std::string percent(double part, double whole) {
 }
 double gbps(double bytes, double us) {
     return us > 0.0 ? bytes / us / 1000.0 : 0.0;
+}
+
+void write_dual(FILE * fp) {
+    if (!g_dual_set) return;
+    fprintf(fp, "\n5) THỬ HAI KÊNH DMA LÚC KHỞI ĐỘNG (không qua IP)\n");
+    if (g_dual.note) {
+        fprintf(fp, "  Không đo được: %s.\n", g_dual.note);
+        return;
+    }
+    const auto row = [](const char * name, const double (&v)[3]) {
+        return std::vector<std::string>{ name, num(v[0], 2), num(v[1], 2), num(v[2], 2),
+                                         num(v[2] / std::max(v[0], v[1]), 2) + " lần" };
+    };
+    fpga_log_table({
+        { "Phép thử", "Kênh 0 (GB/s)", "Kênh 1 (GB/s)", "Cả hai (GB/s)", "Cả hai so với một" },
+        row("Chỉ đọc DDR", g_dual.read_gbps),
+        row("Chép DDR sang DDR", g_dual.copy_gbps),
+    });
+    if (g_dual.ddr_read_bytes > 0.0) {
+        fprintf(fp, "  Kiểm tra chéo: hai kênh đọc %.0f MB, DDR đếm %.0f MB ở cổng 5.\n", g_dual.expected_bytes / 1e6,
+                g_dual.ddr_read_bytes / 1e6);
+    } else {
+        fprintf(fp, "  Không có bộ đếm DDR để kiểm tra chéo.\n");
+    }
 }
 
 void write_report() {
@@ -317,6 +343,7 @@ void write_report() {
         first += g.tokens;
     }
     fpga_log_table(rows);
+    write_dual(fp);
 
     fprintf(fp, "\nCách tính trần:\n");
     fprintf(fp, "  Cổng vào IP = 16 byte x %.2f MHz%s\n", (pl_hz > 0.0 ? pl_hz : PL_CLOCK_FALLBACK_HZ) / 1e6,
@@ -347,6 +374,23 @@ void fpga_bw_start(const char * apm_dev, size_t apm_bytes) {
 
 void fpga_bw_set_dma_probe(double ddr_to_ddr_gbps) {
     g_dma_probe_gbps = ddr_to_ddr_gbps;
+}
+
+void fpga_bw_set_dual_probe(const fpga_bw_dual_t & result) {
+    g_dual     = result;
+    g_dual_set = true;
+}
+
+bool fpga_bw_probe_begin() {
+    fpga_bw_token_begin(true);
+    return g_window_open;
+}
+
+double fpga_bw_probe_end() {
+    g_window_open = false;
+    apm_write(APM_CONTROL, g_saved_control);
+    const unsigned counter = 2U * (APM_PORTS - 1U) + 1U;  // port 5, bytes read
+    return apm_read(APM_IRQ_STATUS) == 0U ? (double) apm_read(APM_COUNTER0 + 0x10U * counter) : 0.0;
 }
 
 void fpga_bw_token_begin(bool decode) {
