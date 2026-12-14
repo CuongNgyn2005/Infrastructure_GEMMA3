@@ -216,6 +216,7 @@ static constexpr uint32_t VPU_CAP_P2_TWO_ROW_TRANSPORT          = 0x00000080;
 static constexpr uint32_t SPU_CAP_VPU_RAW_STREAM                = 0x00000100;
 static constexpr uint32_t SPU_CAP_VPU_Q8_SCALE_STREAM           = 0x00000200;
 static constexpr uint32_t SPU_CAP_VPU_Q8_SCALE_PAIR_STREAM      = 0x00000400;
+static constexpr uint32_t SPU_CAP_PARAM_BANK_SPLIT              = 0x00001000;  // idle PARAM bank writable mid-stream
 static constexpr uint32_t FPGA_REQUIRED_STREAM_PROTOCOL_VERSION = 2;
 static constexpr uint32_t FPGA_EXPECTED_BITSTREAM_ID            = 0x56505532U;  // "VPU2"
 // "P2" ABI v3:
@@ -295,6 +296,30 @@ static constexpr uint32_t ZDMA_ISR_CLEAR_ALL     = 0x00000FFF;
 static constexpr uint32_t ZDMA_ISR_DMA_DONE      = 0x00000400;
 static constexpr uint32_t ZDMA_ISR_ERROR_MASK    = 0x00000BF9;
 static constexpr uint32_t ZDMA_DATA_ATTR_AXCACHE = 0x04C3D30F;
+static constexpr uint32_t ZDMA_CTRL0_SIMPLE      = 0x00000080;  // register descriptors, same value as fpga_dma_init()
+static constexpr uint32_t ZDMA_CTRL0_CHAIN       = 0x000000C0;  // plus POINT_TYPE: descriptors fetched from DDR
+static constexpr uint32_t ZDMA_DSCR_CTRL_STOP    = 0x00000010;  // last source descriptor of a chain
+
+// Linear descriptor as XZDma_LiDscr. Source and destination lists are separate contiguous arrays.
+struct zdma_linear_dscr_t {
+    uint64_t addr;
+    uint32_t size;
+    uint32_t ctrl;
+};
+static_assert(sizeof(zdma_linear_dscr_t) == 16U, "unexpected ZDMA linear descriptor size");
+// The lists use the DDR side of the SCRATCH window, which is free: SCRATCH reaches the IP over MMIO only.
+static constexpr size_t   ZDMA_CHAIN_MAX     = 4U;
+static constexpr uint32_t ZDMA_CHAIN_SRC_OFF = SPU_SCRATCH_BASE;
+static constexpr uint32_t ZDMA_CHAIN_DST_OFF = SPU_SCRATCH_BASE + 0x100U;
+static_assert(ZDMA_CHAIN_SRC_OFF + ZDMA_CHAIN_MAX * sizeof(zdma_linear_dscr_t) <= ZDMA_CHAIN_DST_OFF,
+              "ZDMA descriptor lists overlap");
+static_assert((ZDMA_CHAIN_SRC_OFF % 64U) == 0U && (ZDMA_CHAIN_DST_OFF % 64U) == 0U,
+              "ZDMA descriptor lists must be 64-byte aligned");
+static_assert(ZDMA_CHAIN_SRC_OFF / 4096U ==
+                  (ZDMA_CHAIN_DST_OFF + ZDMA_CHAIN_MAX * sizeof(zdma_linear_dscr_t) - 1U) / 4096U,
+              "ZDMA descriptor lists must share one 4 KiB page");
+static_assert(ZDMA_CHAIN_DST_OFF + ZDMA_CHAIN_MAX * sizeof(zdma_linear_dscr_t) <= SPU_SCRATCH_END,
+              "ZDMA descriptor lists exceed the SCRATCH window");
 
 static constexpr size_t  FPGA_P2_PACK_PARALLEL_MIN_BYTES               = 256U * 1024U;
 
@@ -464,6 +489,7 @@ typedef struct {
     uint32_t                          spu_stream_error_before;
     bool                              weight_bank_reused;  // valid within one weight-tile column loop
     bool                              weight_prefetched;
+    bool                              scale_prefetched;    // SCALE went out in the WEIGHT prefetch chain
     bool                              act_bank_reused;
     bool                              act_staged;  // activation already written to ACT_BASE
     bool                              p3_split_scale;
@@ -756,6 +782,14 @@ static long long g_p2_weight_prefetch_hook_reads    = 0;
 static long long g_p2_weight_prefetch_late_reads    = 0;
 static long long g_p2_weight_prefetch_partial_reads = 0;
 static long long g_zdma_lean_setup_desc             = 0;
+static bool      g_zdma_chain_enabled               = false;  // set by fpga_dma_chain_self_test()
+static bool      g_zdma_chain_scale                 = false;
+static long long g_zdma_chain_jobs                  = 0;
+static long long g_zdma_chain_segments              = 0;
+static long long g_zdma_chain_scale_prefetched      = 0;
+static long long g_zdma_chain_scale_consumed        = 0;
+static uint64_t  g_zdma_chain_bytes                 = 0;
+static long long g_zdma_chain_total_byte_errors     = 0;
 static bool      g_p2_cycle_phases_enabled          = false;
 static long long g_p2_cycle_count                   = 0;
 enum { P2HW_ADMIT, P2HW_STORE, P2HW_STAGE_ACT, P2HW_COUNT };
@@ -2159,6 +2193,151 @@ static bool fpga_dma_copy(uint64_t                     src_phys,
     return true;
 }
 
+struct fpga_dma_seg_t {
+    uint64_t src;
+    uint64_t dst;
+    size_t   bytes;
+    size_t   split_type;  // index into g_zdma_split
+};
+
+static void zdma_write_linear_dscr(uint32_t off, uint64_t addr, size_t bytes, uint32_t ctrl) {
+    volatile uint32_t * const w = (volatile uint32_t *) ddr_ptr(off, sizeof(zdma_linear_dscr_t));
+    w[0] = (uint32_t) (addr & 0xFFFFFFFFULL);
+    w[1] = (uint32_t) (addr >> 32);
+    w[2] = (uint32_t) bytes;
+    w[3] = ctrl;
+}
+
+// Sends up to ZDMA_CHAIN_MAX DDR->MY_IP segments with one START; ZDMA fetches the descriptors itself.
+// Past the CTRL0 write, every return leaves the channel disabled and back in simple mode.
+static bool fpga_dma_chain(const fpga_dma_seg_t *       segs,
+                           size_t                       count,
+                           const char *                 tag,
+                           const fpga_dma_poll_hook_t * poll_hook) {
+    const long long setup_start = now_us();
+    if (!dma_is_mapped()) {
+        LOGE("ZDMA chain is not mapped for tag=%s", tag ? tag : "?");
+        return false;
+    }
+    if (!segs || count == 0U || count > ZDMA_CHAIN_MAX) {
+        LOGE("ZDMA chain segment count rejected tag=%s count=%zu max=%zu", tag ? tag : "?", count, ZDMA_CHAIN_MAX);
+        return false;
+    }
+    size_t total = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        const fpga_dma_seg_t & seg = segs[i];
+        if (seg.bytes == 0U || seg.bytes > g_zdma_max_transfer_bytes || seg.split_type >= g_zdma_split.size() ||
+            !phys_range_fits(seg.src, seg.bytes, DDR_BASE_PHYS, g_ddr_map_size) ||
+            !phys_range_fits(seg.dst, seg.bytes, LMM_BASE_PHYS, g_vpu_map_size)) {
+            LOGE("ZDMA chain segment rejected tag=%s segment=%zu/%zu src=0x%llx dst=0x%llx bytes=%zu type=%zu",
+                 tag ? tag : "?", i + 1U, count, (unsigned long long) seg.src, (unsigned long long) seg.dst, seg.bytes,
+                 seg.split_type);
+            return false;
+        }
+        total += seg.bytes;
+    }
+    fpga_dma_profile_transfer profile(tag, total);
+
+    if (!zdma_wait_channel_disabled(tag, "before_chain")) {
+        return false;
+    }
+    (void) zdma_total_byte_clear();
+
+    for (size_t i = 0U; i < count; ++i) {
+        uint32_t src_ddr_off = 0;
+        if (!phys_to_ddr_offset(segs[i].src, segs[i].bytes, &src_ddr_off) ||
+            !fpga_p2_ddr_sync(src_ddr_off, segs[i].bytes, false, tag)) {
+            LOGE("ZDMA chain source sync failed tag=%s segment=%zu/%zu", tag ? tag : "?", i + 1U, count);
+            return false;
+        }
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        const uint32_t off = (uint32_t) (i * sizeof(zdma_linear_dscr_t));
+        zdma_write_linear_dscr(ZDMA_CHAIN_SRC_OFF + off, segs[i].src, segs[i].bytes,
+                               i + 1U == count ? ZDMA_DSCR_CTRL_STOP : 0U);
+        zdma_write_linear_dscr(ZDMA_CHAIN_DST_OFF + off, segs[i].dst, segs[i].bytes, 0U);
+    }
+    const size_t list_bytes = count * sizeof(zdma_linear_dscr_t);
+    if (!fpga_p2_ddr_sync(ZDMA_CHAIN_SRC_OFF, list_bytes, false, tag) ||
+        !fpga_p2_ddr_sync(ZDMA_CHAIN_DST_OFF, list_bytes, false, tag)) {
+        return false;
+    }
+    if (!zdma_clear_isr_for_new_transfer(tag)) {
+        return false;
+    }
+
+    g_dma->ZDMA_CH_CTRL0 = ZDMA_CTRL0_CHAIN;
+    zdma_set_addr(&g_dma->ZDMA_CH_SRC_START_LSB, &g_dma->ZDMA_CH_SRC_START_MSB,
+                  DDR_BASE_PHYS + (uint64_t) ZDMA_CHAIN_SRC_OFF);
+    zdma_set_addr(&g_dma->ZDMA_CH_DST_START_LSB, &g_dma->ZDMA_CH_DST_START_MSB,
+                  DDR_BASE_PHYS + (uint64_t) ZDMA_CHAIN_DST_OFF);
+    mmio_fence();
+
+    const long long t0 = now_us();
+    profile.launch();
+    const long long start_us = now_us();
+    g_dma->ZDMA_CH_CTRL2 = ZDMA_CTRL2_START;
+    mmio_fence();
+
+    zdma_completion_info_t completion = {};
+    long long hook_us = 0, hook_calls = 0, done_after_hook = 0;
+    const bool completed = zdma_wait_transfer_complete(tag, &completion, poll_hook, t0,
+                                                       &hook_us, &hook_calls, &done_after_hook);
+    const long long wait_end = now_us();
+    if (!completed && !zdma_wait_channel_disabled(tag, "chain_completion_failure")) {
+        fpga_fatal("ZDMA EN remained set after chain completion failure; refusing slot reuse");
+    }
+    const uint32_t moved = g_dma->ZDMA_CH_TOTAL_BYTE;
+    g_dma->ZDMA_CH_CTRL0 = ZDMA_CTRL0_SIMPLE;
+    mmio_fence();
+    if (!completed) {
+        LOGE("ZDMA chain did not complete tag=%s segments=%zu bytes=%zu total_bytes=0x%08x", tag ? tag : "?", count,
+             total, moved);
+        return false;
+    }
+    if ((size_t) moved != total) {
+        ++g_zdma_chain_total_byte_errors;
+        LOGE("ZDMA chain byte count mismatch tag=%s segments=%zu want=%zu got=%u", tag ? tag : "?", count, total,
+             moved);
+        return false;
+    }
+
+    if (g_token_timing.active) {
+        g_token_timing.zdma_descriptors += (long long) count;
+        g_token_timing.zdma_bytes += total;
+        g_token_timing.zdma_elapsed_us += wait_end - t0;
+        g_token_timing.zdma_polls += completion.polls;
+        if (completion.polls == 0) {
+            g_token_timing.zdma_zero_poll_descriptors++;
+        }
+        if (completion.saw_enabled) {
+            g_token_timing.zdma_saw_enabled_descriptors++;
+        }
+        for (size_t i = 0U; i < count; ++i) {
+            switch (segs[i].split_type) {
+                case 0:  g_token_timing.zdma_act_descriptors++;    break;
+                case 1:  g_token_timing.zdma_weight_descriptors++; break;
+                case 2:  g_token_timing.zdma_scale_descriptors++;  break;
+                case 3:  g_token_timing.zdma_result_descriptors++; break;
+                default: g_token_timing.zdma_other_descriptors++;  break;
+            }
+            ++g_zdma_split[segs[i].split_type].desc;
+            g_zdma_split[segs[i].split_type].bytes += (long long) segs[i].bytes;
+        }
+        // One START serves the whole chain, so its time belongs to the first segment's type.
+        fpga_zdma_split_t & split = g_zdma_split[segs[0].split_type];
+        split.setup_us += start_us - setup_start;
+        split.wait_us += wait_end - start_us;
+        split.hook_us += hook_us;
+        split.hook_calls += hook_calls;
+        split.done_after_hook += done_after_hook;
+        split.polls += completion.polls;
+    }
+
+    profile.success();
+    return true;
+}
+
 static void zdma_format_error_mask(uint32_t isr, char * out, size_t out_size) {
     struct zdma_error_name_t {
         uint32_t     mask;
@@ -2618,6 +2797,101 @@ static void fpga_p3_scratch_mmio_self_test() {
             }
         }
     }
+}
+
+static uint32_t fpga_dma_chain_test_word(uint32_t index) {
+    return (index * 0x9E3779B1U) ^ 0xA5C35A3CU;  // odd multiplier: every index gives a different word
+}
+
+// Returns "ok" or the failed check. Runs before any tile, so PARAM, WEIGHT and their DDR staging are free.
+static const char * fpga_dma_chain_self_test_run(double * chain_us, double * simple_us) {
+    static constexpr uint32_t PARAM_BYTES  = 64U * 1024U;
+    static constexpr uint32_t READBACK_OFF = SPU_PARAM_BASE + PARAM_BYTES;
+    static constexpr uint32_t WEIGHT_PART  = 256U * 1024U;
+    static constexpr int      TIMING_REPS  = 8;
+    static_assert(READBACK_OFF + PARAM_BYTES <= SPU_PARAM_END, "chain self-test exceeds the PARAM staging window");
+
+    const size_t words = PARAM_BYTES / sizeof(uint32_t);
+    volatile uint32_t * const want = ddr_checked_u32_ptr(SPU_PARAM_BASE, PARAM_BYTES);
+    volatile uint32_t * const got  = ddr_checked_u32_ptr(READBACK_OFF, PARAM_BYTES);
+    for (size_t i = 0U; i < words; ++i) {
+        want[i] = fpga_dma_chain_test_word((uint32_t) i);
+        got[i]  = ~fpga_dma_chain_test_word((uint32_t) i);
+    }
+    if (!fpga_p2_ddr_sync(READBACK_OFF, PARAM_BYTES, false, "CHAIN_SELFTEST")) {
+        return "selftest_transfer";
+    }
+
+    const uint64_t ddr_param = DDR_BASE_PHYS + (uint64_t) SPU_PARAM_BASE;
+    const uint64_t ip_param  = LMM_BASE_PHYS + (uint64_t) SPU_PARAM_BASE;
+    const fpga_dma_seg_t param[3] = {
+        { ddr_param,           ip_param,           0x4000U, 2U },
+        { ddr_param + 0x4000U, ip_param + 0x4000U, 0x4000U, 2U },
+        { ddr_param + 0x8000U, ip_param + 0x8000U, 0x8000U, 2U },
+    };
+    if (!fpga_dma_chain(param, 3U, "CHAIN_SELFTEST", nullptr) ||
+        !fpga_dma_copy(ip_param, DDR_BASE_PHYS + (uint64_t) READBACK_OFF, PARAM_BYTES, "CHAIN_SELFTEST")) {
+        return "selftest_transfer";
+    }
+    for (size_t i = 0U; i < words; ++i) {
+        const uint32_t value = got[i];
+        if (value != fpga_dma_chain_test_word((uint32_t) i)) {
+            LOGE("ZDMA chain self-test mismatch word=%zu got=0x%08x want=0x%08x", i, value,
+                 fpga_dma_chain_test_word((uint32_t) i));
+            return "selftest_mismatch";
+        }
+    }
+
+    // Timing only: WEIGHT has no AXI read path, so its contents cannot be checked here.
+    const uint64_t ddr_weight = DDR_BASE_PHYS + (uint64_t) WEIGHT_BASE;
+    const uint64_t ip_weight  = LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE;
+    const fpga_dma_seg_t weight[2] = {
+        { ddr_weight,               ip_weight,               WEIGHT_PART, 4U },
+        { ddr_weight + WEIGHT_PART, ip_weight + WEIGHT_PART, WEIGHT_PART, 4U },
+    };
+    const long long t0 = monotonic_now_us();
+    for (int rep = 0; rep < TIMING_REPS; ++rep) {
+        if (!fpga_dma_chain(weight, 2U, "CHAIN_SELFTEST", nullptr)) {
+            return "selftest_transfer";
+        }
+    }
+    const long long t1 = monotonic_now_us();
+    for (int rep = 0; rep < TIMING_REPS; ++rep) {
+        if (!fpga_dma_copy(ddr_weight, ip_weight, 2U * WEIGHT_PART, "CHAIN_SELFTEST")) {
+            return "selftest_transfer";
+        }
+    }
+    *chain_us  = (double) (t1 - t0) / TIMING_REPS;
+    *simple_us = (double) (monotonic_now_us() - t1) / TIMING_REPS;
+    return "ok";
+}
+
+static void fpga_dma_chain_self_test(void) {
+    g_zdma_chain_enabled = false;
+    g_zdma_chain_scale   = false;
+    const uint32_t spu_caps = vpu_rd32(REG_SPU_CAPS);
+    double         chain_us = 0.0, simple_us = 0.0;
+    const char *   reason   = fpga_dma_chain_self_test_run(&chain_us, &simple_us);
+    if (strcmp(reason, "ok") == 0) {
+        g_zdma_chain_enabled = true;
+        g_zdma_chain_scale   = (spu_caps & SPU_CAP_PARAM_BANK_SPLIT) != 0U;
+        if (!g_zdma_chain_scale) {
+            reason = "param_bank_split_missing";
+        }
+    } else {
+        if (!zdma_wait_channel_disabled("CHAIN_SELFTEST", "after_failure")) {
+            fpga_fatal("ZDMA EN remained set after the chain self-test; refusing the channel");
+        }
+        g_dma->ZDMA_CH_CTRL0 = ZDMA_CTRL0_SIMPLE;
+        mmio_fence();
+        if (!zdma_clear_isr_for_new_transfer("CHAIN_SELFTEST")) {
+            fpga_fatal("ZDMA ISR did not clear after the chain self-test; refusing the channel");
+        }
+        LOGE("ZDMA chain self-test failed reason=%s action=use_simple_descriptors", reason);
+    }
+    fpga_log_line(true, "ZDMA_CHAIN_INIT", true,
+                  "enabled=%d scale=%d spu_caps=0x%08x reason=%s chain512k_us=%.2f simple512k_us=%.2f",
+                  g_zdma_chain_enabled ? 1 : 0, g_zdma_chain_scale ? 1 : 0, spu_caps, reason, chain_us, simple_us);
 }
 
 // ===== 7. Activation quantization =====
@@ -3684,6 +3958,12 @@ static void fpga_host_offload_configure() {
     g_p2_weight_prefetch_late_reads    = 0;
     g_p2_weight_prefetch_partial_reads = 0;
     g_zdma_lean_setup_desc             = 0;
+    g_zdma_chain_jobs                  = 0;
+    g_zdma_chain_segments              = 0;
+    g_zdma_chain_scale_prefetched      = 0;
+    g_zdma_chain_scale_consumed        = 0;
+    g_zdma_chain_bytes                 = 0;
+    g_zdma_chain_total_byte_errors     = 0;
     g_p2_cycle_count                   = 0;
     for (int i = 0; i < P2CP_COUNT; ++i) g_p2_cycle_us[i] = 0;
     fpga_q8_pack_set_pair_stores(k_fpga_pair_mem_ops);
@@ -5165,6 +5445,11 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
         LOGE("P2 WEIGHT prefetch state invalid job=%u tile=%u", job.job_id, job.tile_id);
         return false;
     }
+    if (job.scale_prefetched && (!job.weight_prefetched || !job.p3_split_scale)) {
+        LOGE("P2 SCALE prefetch state invalid job=%u tile=%u weight_prefetched=%d p3=%d", job.job_id, job.tile_id,
+             job.weight_prefetched ? 1 : 0, job.p3_split_scale ? 1 : 0);
+        return false;
+    }
     const bool weight_dma_needed = !job.weight_bank_reused && !job.weight_prefetched;
     vpu_select_banks(job.bank, job.bank);
     vpu_wr32(REG_CTRL, CTRL_CLEAR_DONE);
@@ -5238,13 +5523,15 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
         }
         scratch_stage_us = now_us() - scratch_stage_start;
     }
-    if (job.p3_split_scale) {
-        const uint32_t param_off = SPU_PARAM_BASE + (uint32_t) (job.bank & 1) * P3_BANK_BYTES;
-        if (!fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.scale_src_off, LMM_BASE_PHYS + param_off,
-                           job.scale_bytes, "SPU_SCALE")) return false;
-    } else if (!fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.scale_src_off, LMM_BASE_PHYS + (uint64_t) SPU_PARAM_BASE,
-                       job.scale_bytes, "SPU_SCALE")) {
-        return false;
+    if (!job.scale_prefetched) {
+        if (job.p3_split_scale) {
+            const uint32_t param_off = SPU_PARAM_BASE + (uint32_t) (job.bank & 1) * P3_BANK_BYTES;
+            if (!fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.scale_src_off, LMM_BASE_PHYS + param_off,
+                               job.scale_bytes, "SPU_SCALE")) return false;
+        } else if (!fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.scale_src_off,
+                                  LMM_BASE_PHYS + (uint64_t) SPU_PARAM_BASE, job.scale_bytes, "SPU_SCALE")) {
+            return false;
+        }
     }
     const long long dma_scale1 = now_us();
 
@@ -5291,6 +5578,7 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
     }
 
     if (job.weight_prefetched) ++g_p2_weight_prefetch_consumed;
+    if (job.scale_prefetched) ++g_zdma_chain_scale_consumed;
     return true;
 }
 
@@ -5571,6 +5859,7 @@ static bool fpga_p2_weight_prefetch_promote(fpga_p2_dma_pipeline_lookahead_t & l
     if (!fpga_p2_dma_pipeline_finalize(lookahead)) return false;
     ready = lookahead;
     ready.job.weight_prefetched = false;
+    ready.job.scale_prefetched  = false;
     lookahead = {};
     return true;
 }
@@ -5580,7 +5869,7 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
     fpga_tile_job_t & job = ready.job;
     const int run_bank = running.bank & 1;
     if (!ready.valid || ready.consumed || ready.worker_submitted || ready.worker1_submitted ||
-        ready.worker2_submitted || job.weight_prefetched || job.weight_bank_reused ||
+        ready.worker2_submitted || job.weight_prefetched || job.scale_prefetched || job.weight_bank_reused ||
         (job.bank & 1) == run_bank || job.weight_bytes == 0U ||
         !(job.p2_residency_hit ?
               fpga_p2_residency_job_still_valid(job) :
@@ -5588,6 +5877,33 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
                                                job.scale_bytes))) {
         LOGE("P2 WEIGHT prefetch precondition failed job=%u tile=%u", job.job_id, job.tile_id);
         return false;
+    }
+    fpga_dma_seg_t segs[ZDMA_CHAIN_MAX];
+    size_t         seg_count  = 0U;
+    uint64_t       seg_bytes  = 0U;
+    bool           with_scale = false;
+    if (g_zdma_chain_enabled) {
+        // The running job locks only its own PARAM bank, so the idle bank can take SCALE with the WEIGHT.
+        with_scale = g_zdma_chain_scale && job.p3_split_scale && job.scale_bytes > 0U &&
+                     job.scale_bytes <= P3_BANK_BYTES;
+        const size_t weight_segs = (job.weight_bytes + g_zdma_max_transfer_bytes - 1U) / g_zdma_max_transfer_bytes;
+        if (weight_segs + (with_scale ? 1U : 0U) > ZDMA_CHAIN_MAX) {
+            LOGE("P2 WEIGHT prefetch chain too long job=%u tile=%u weight_bytes=%zu scale=%d max=%zu", job.job_id,
+                 job.tile_id, job.weight_bytes, with_scale ? 1 : 0, ZDMA_CHAIN_MAX);
+            return false;
+        }
+        for (size_t off = 0U; off < job.weight_bytes; off += g_zdma_max_transfer_bytes) {
+            segs[seg_count++] = { DDR_BASE_PHYS + (uint64_t) job.weight_src_off + off,
+                                  LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE + off,
+                                  std::min(g_zdma_max_transfer_bytes, job.weight_bytes - off), 4U };
+        }
+        if (with_scale) {
+            segs[seg_count++] = { DDR_BASE_PHYS + (uint64_t) job.scale_src_off,
+                                  LMM_BASE_PHYS + (uint64_t) SPU_PARAM_BASE +
+                                      (uint64_t) (job.bank & 1) * P3_BANK_BYTES,
+                                  job.scale_bytes, 2U };
+        }
+        seg_bytes = (uint64_t) job.weight_bytes + (with_scale ? (uint64_t) job.scale_bytes : 0U);
     }
     const uint32_t want_pre  = (uint32_t) (job.bank & 1) | ((uint32_t) run_bank << 1);
     const uint32_t want_post = (uint32_t) run_bank | ((uint32_t) run_bank << 1);
@@ -5600,10 +5916,13 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
         return false;
     }
     const fpga_dma_poll_hook_t hook = { fpga_p2_prefetch_read_poll_chunked, read_ctx };
+    const fpga_dma_poll_hook_t * const poll_hook =
+        (read_ctx && (read_ctx->job || read_ctx->host_work)) ? &hook : nullptr;
     const long long t0 = now_us();
-    const bool dma_ok = fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.weight_src_off,
-                                      LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE, job.weight_bytes, "PREFETCH_W",
-                                      (read_ctx && (read_ctx->job || read_ctx->host_work)) ? &hook : nullptr);
+    const bool dma_ok = g_zdma_chain_enabled ?
+        fpga_dma_chain(segs, seg_count, "PREFETCH_W", poll_hook) :
+        fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.weight_src_off,
+                      LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE, job.weight_bytes, "PREFETCH_W", poll_hook);
     const long long dt = now_us() - t0;
     vpu_select_banks(run_bank, run_bank);
     const uint32_t rb_post = vpu_rd32(REG_BANK);
@@ -5614,6 +5933,13 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
         return false;
     }
     job.weight_prefetched = true;
+    job.scale_prefetched  = with_scale;
+    if (g_zdma_chain_enabled) {
+        ++g_zdma_chain_jobs;
+        g_zdma_chain_segments += (long long) seg_count;
+        g_zdma_chain_bytes += seg_bytes;
+        if (with_scale) ++g_zdma_chain_scale_prefetched;
+    }
     ++g_p2_weight_prefetch_jobs;
     g_p2_weight_prefetch_bytes += (uint64_t) job.weight_bytes;
     g_p2_weight_prefetch_dma_us += dt;
@@ -5812,7 +6138,10 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     }
                 }
 
-                if (!weight_prefetch || !pipeline_prepared) prepared.weight_prefetched = false;
+                if (!weight_prefetch || !pipeline_prepared) {
+                    prepared.weight_prefetched = false;
+                    prepared.scale_prefetched  = false;
+                }
                 prepared.weight_bank_reused = m > 1 && weight_bank_loaded[bank];
                 prepared.act_bank_reused = reuse_act && act_bank_valid[bank];
                 prepared.p3_scratch_valid = p3_scratch_valid;
@@ -6791,6 +7120,7 @@ int fpga_init(void) {
         fpga_fatal("P3 split-scale requires admitted SPU scale stream and ping-pong banks");
     }
     fpga_p3_scratch_mmio_self_test();
+    fpga_dma_chain_self_test();
 
     // P2 requires the admitted descriptor/bank scheduler.
     g_pingpong_scheduler_enabled = g_p2_init_requested && g_vpu_pingpong_supported && g_vpu_descriptor_supported &&
@@ -7047,6 +7377,10 @@ void fpga_cleanup(void) {
         g_p2_weight_prefetch_skip_geometry, g_p2_weight_prefetch_restarts,
         g_p2_weight_prefetch_hook_reads, g_p2_weight_prefetch_late_reads,
         g_p2_weight_prefetch_partial_reads);
+    fpga_log_line(true, "ZDMA_CHAIN", true,
+        "chains=%lld segments=%lld scale_prefetched=%lld scale_consumed=%lld bytes=%llu total_byte_errors=%lld",
+        g_zdma_chain_jobs, g_zdma_chain_segments, g_zdma_chain_scale_prefetched, g_zdma_chain_scale_consumed,
+        (unsigned long long) g_zdma_chain_bytes, g_zdma_chain_total_byte_errors);
     fpga_ip_timer_log();
     fpga_log_line(true, "VOCAB_TAIL", true, "decode_tokens=%lld total_us=%lld avg_us=%lld", g_vocab_tail_tokens,
                   g_vocab_tail_us, g_vocab_tail_tokens > 0 ? g_vocab_tail_us / g_vocab_tail_tokens : 0LL);
