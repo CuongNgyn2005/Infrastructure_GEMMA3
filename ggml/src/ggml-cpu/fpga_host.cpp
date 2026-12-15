@@ -141,6 +141,9 @@ static constexpr uint32_t ACT_BASE               = 0x00010000;
 static constexpr uint32_t ACT_END                = 0x00020000;
 static constexpr uint32_t WEIGHT_BASE            = 0x00100000;
 static constexpr uint32_t WEIGHT_END             = 0x00200000;
+static constexpr uint32_t WEIGHT_EVEN_IP_OFF       = 0x00180000;  // compact even pairs, port 1
+static constexpr uint32_t DUAL_WINDOW_BYTES        = 0x00040000;
+static constexpr uint64_t DUAL_P2_ODD_PHYS         = 0x00000000B0100000ULL;  // compact odd pairs, port 2
 static constexpr uint32_t RESULT_BASE            = 0x00200000;
 static constexpr uint32_t RESULT_END             = 0x00210000;
 static constexpr uint32_t SPU_OUT_BASE           = 0x00340000;
@@ -217,6 +220,11 @@ static constexpr uint32_t SPU_CAP_VPU_RAW_STREAM                = 0x00000100;
 static constexpr uint32_t SPU_CAP_VPU_Q8_SCALE_STREAM           = 0x00000200;
 static constexpr uint32_t SPU_CAP_VPU_Q8_SCALE_PAIR_STREAM      = 0x00000400;
 static constexpr uint32_t SPU_CAP_PARAM_BANK_SPLIT              = 0x00001000;  // idle PARAM bank writable mid-stream
+static constexpr uint32_t SPU_CAP_DUAL_WEIGHT_PORT = 0x00002000;  // s01_axi weight port present
+static constexpr uint32_t REG_DUAL_P1_EVEN_BEATS   = 0x00000220;
+static constexpr uint32_t REG_DUAL_P2_BEATS        = 0x00000224;
+static constexpr uint32_t REG_DUAL_P2_REJECTS      = 0x00000228;
+static constexpr uint32_t REG_DUAL_COLLISIONS      = 0x0000022C;
 static constexpr uint32_t FPGA_REQUIRED_STREAM_PROTOCOL_VERSION = 2;
 static constexpr uint32_t FPGA_EXPECTED_BITSTREAM_ID            = 0x56505532U;  // "VPU2"
 // "P2" ABI v3:
@@ -235,6 +243,9 @@ static constexpr long long FPGA_DEFAULT_DMA_TIMEOUT_US          = 5000000LL;
 static constexpr long long FPGA_DEFAULT_IP_TIMEOUT_US           = 5000000LL;
 // Per-descriptor ZDMA cap; 512 KiB WEIGHT copies corrupted staging on the board.
 static constexpr size_t    FPGA_DEFAULT_ZDMA_MAX_TRANSFER_BYTES = 256U * 1024U;
+static_assert(WEIGHT_EVEN_IP_OFF >= WEIGHT_BASE + 0x80000U, "even-pair window overlaps the full WEIGHT layout");
+static_assert(WEIGHT_EVEN_IP_OFF + DUAL_WINDOW_BYTES <= WEIGHT_END, "even-pair window exceeds the WEIGHT window");
+static_assert(DUAL_WINDOW_BYTES <= FPGA_DEFAULT_ZDMA_MAX_TRANSFER_BYTES, "dual window exceeds one ZDMA descriptor");
 static constexpr int       FPGA_DEFAULT_SUMMARY_DETAIL_EVERY    = 16;
 
 typedef uint32_t U32;
@@ -784,6 +795,14 @@ static long long g_p2_weight_prefetch_partial_reads = 0;
 static long long g_zdma_lean_setup_desc             = 0;
 static bool      g_zdma_chain_enabled               = false;  // set by fpga_dma_chain_self_test()
 static bool      g_zdma_chain_scale                 = false;
+static volatile dma_ctrl * g_dma1                = nullptr;
+static int                 g_dma1_fd             = -1;
+static bool                g_dual_weight_enabled = false;
+static uint32_t            g_dual_hw_base[4]     = {};   // 0x220..0x22C after init
+static uint32_t            g_dual_hw_final[4]    = {};   // 0x220..0x22C read in cleanup, before unmap
+static bool                g_dual_was_enabled    = false;
+static long long           g_dual_transfers = 0, g_dual_ch1_tail_us = 0;
+static uint64_t            g_dual_even_bytes = 0, g_dual_odd_bytes = 0;
 static long long g_zdma_chain_jobs                  = 0;
 static long long g_zdma_chain_segments              = 0;
 static long long g_zdma_chain_scale_prefetched      = 0;
@@ -1175,7 +1194,7 @@ static void fpga_report_ignored_env() {
     static const char * const kept[] = {
         "FPGA_P2_RESIDENCY_MB", "FPGA_P2_CYCLE_PHASES", "FPGA_VPU_UIO", "FPGA_DDR_UIO",
         "FPGA_DMA_UIO",         "FPGA_DMA_PROFILE",     "FPGA_TEARDOWN_TRACE",
-        "FPGA_BW_REPORT",
+        "FPGA_BW_REPORT",       "FPGA_DUAL_WEIGHT",
     };
     for (char ** entry = environ; entry && *entry; ++entry) {
         if (strncmp(*entry, "FPGA_", 5) != 0) {
@@ -2335,6 +2354,197 @@ static bool fpga_dma_chain(const fpga_dma_seg_t *       segs,
     }
 
     profile.success();
+    return true;
+}
+
+// ZDMA channel 1: bandwidth probe and the dual weight port.
+#define DMA1_BASE_PHYS 0x00000000fd510000LL
+static constexpr uint32_t FPGA_BW_CTRL0_NORMAL    = 0x00000080;  // same value as fpga_dma_init()
+static constexpr uint32_t FPGA_BW_CTRL0_READ_ONLY = 0x000000A0;  // plus XZDMA_CTRL0_RDONLY_MASK
+
+struct fpga_bw_channel_t {
+    volatile dma_ctrl * regs;
+    uint64_t            src, dst;
+};
+
+// Returns nullptr when channel 1 is mapped and idle, else the reason. Nothing is written here.
+static const char * fpga_bw_open_dma1(volatile dma_ctrl ** regs, int * fd) {
+    std::string dev, name, uio;
+    size_t      bytes  = 0;
+    uint64_t    offset = 0;
+    if (!find_uio_device_by_addr(DMA1_BASE_PHYS, "dma-controller", &dev, &bytes, &name) || bytes != DMA_MMAP_SIZE ||
+        !uio_name_from_dev_path(dev, &uio) || !parse_uio_map_offset(uio, &offset) || offset != 0U) {
+        return "dma1_uio_not_found";
+    }
+    *fd = open(dev.c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
+    if (*fd < 0) {
+        return "dma1_open_failed";
+    }
+    if (flock(*fd, LOCK_EX | LOCK_NB) != 0) {
+        return "dma1_locked_by_other_process";
+    }
+    void * map = mmap(nullptr, DMA_MMAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, *fd, 0);
+    if (map == MAP_FAILED) {
+        return "dma1_mmap_failed";
+    }
+    *regs = static_cast<volatile dma_ctrl *>(map);
+    return ((*regs)->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U ? "dma1_already_enabled" : nullptr;
+}
+
+// Same transfer settings as fpga_dma_init(), with all interrupts disabled. fpga_bw_launch() writes the
+// descriptors and clears TOTAL_BYTE before every transfer.
+static void fpga_bw_init_dma1(volatile dma_ctrl * c) {
+    c->ZDMA_ERR_CTRL        = 0x00000001;
+    c->ZDMA_CH_ISR          = ZDMA_ISR_CLEAR_ALL;
+    c->ZDMA_CH_IDS          = 0x00000FFF;
+    c->ZDMA_CH_CTRL0        = FPGA_BW_CTRL0_NORMAL;
+    c->ZDMA_CH_CTRL1        = 0x000003FF;
+    c->ZDMA_CH_FCI          = 0x00000000;
+    c->ZDMA_CH_DATA_ATTR    = ZDMA_DATA_ATTR_AXCACHE;
+    c->ZDMA_CH_DSCR_ATTR    = 0x00000000;
+    c->ZDMA_CH_RATE_CTRL    = 0x00000000;
+    c->ZDMA_CH_IRQ_SRC_ACCT = 0x00000000;
+    c->ZDMA_CH_IRQ_DST_ACCT = 0x00000000;
+    mmio_fence();
+}
+
+static bool fpga_bw_launch(const fpga_bw_channel_t & ch, uint32_t bytes) {
+    volatile dma_ctrl * c     = ch.regs;
+    const uint32_t      total = c->ZDMA_CH_TOTAL_BYTE;
+    if (total != 0U) {
+        c->ZDMA_CH_TOTAL_BYTE = total;
+    }
+    c->ZDMA_CH_ISR = ZDMA_ISR_CLEAR_ALL;
+    mmio_fence();
+    const long long t0 = monotonic_now_us();
+    while ((c->ZDMA_CH_ISR & (ZDMA_ISR_DMA_DONE | ZDMA_ISR_ERROR_MASK)) != 0U) {
+        if (monotonic_now_us() - t0 > g_dma_timeout_us) {
+            return false;
+        }
+    }
+    zdma_set_addr(&c->ZDMA_CH_SRC_DSCR_WORD0, &c->ZDMA_CH_SRC_DSCR_WORD1, ch.src);
+    c->ZDMA_CH_SRC_DSCR_WORD2 = bytes;
+    c->ZDMA_CH_SRC_DSCR_WORD3 = 0U;
+    zdma_set_addr(&c->ZDMA_CH_DST_DSCR_WORD0, &c->ZDMA_CH_DST_DSCR_WORD1, ch.dst);
+    c->ZDMA_CH_DST_DSCR_WORD2 = bytes;
+    c->ZDMA_CH_DST_DSCR_WORD3 = 0U;
+    mmio_fence();
+    c->ZDMA_CH_CTRL2 = ZDMA_CTRL2_START;
+    mmio_fence();
+    return true;
+}
+
+// Waits for the channel-1 transfer started by fpga_bw_launch(). Returns false on an AXI error,
+// a timeout with EN clear, or a byte count other than want_bytes. EN stuck set is fatal.
+static bool fpga_dma1_wait(const char * tag, uint32_t want_bytes) {
+    if (!g_dma1) {
+        LOGE("ZDMA ch1 is not mapped tag=%s", tag ? tag : "?");
+        return false;
+    }
+    const long long t0    = now_us();
+    long long       polls = 0;
+    while (true) {
+        const uint32_t ctrl2   = g_dma1->ZDMA_CH_CTRL2;
+        const uint32_t isr     = g_dma1->ZDMA_CH_ISR;
+        const bool     enabled = (ctrl2 & ZDMA_CTRL2_EN) != 0U;
+        if ((isr & ZDMA_ISR_ERROR_MASK) != 0U) {
+            LOGE("ZDMA ch1 error tag=%s isr=0x%08x", tag ? tag : "?", isr);
+            const long long d0 = now_us();
+            long long       drain_polls = 0;
+            while ((g_dma1->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U) {
+                if (now_us() - d0 > g_dma_timeout_us) {
+                    fpga_fatal("ZDMA channel 1 EN remained set; refusing slot reuse");
+                }
+                if ((++drain_polls & 0x3FF) == 0) {
+                    sched_yield();
+                }
+            }
+            mmio_fence();
+            return false;
+        }
+        if ((isr & ZDMA_ISR_DMA_DONE) != 0U && !enabled) {
+            mmio_fence();
+            const uint32_t moved = g_dma1->ZDMA_CH_TOTAL_BYTE;
+            if (moved != want_bytes) {
+                LOGE("ZDMA ch1 byte count mismatch tag=%s want=%u got=%u", tag ? tag : "?", want_bytes, moved);
+                return false;
+            }
+            return true;
+        }
+        if (now_us() - t0 > g_dma_timeout_us) {
+            if ((g_dma1->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U) {
+                fpga_fatal("ZDMA channel 1 EN remained set; refusing slot reuse");
+            }
+            LOGE("ZDMA ch1 completion timeout tag=%s isr=0x%08x ctrl2=0x%08x polls=%lld", tag ? tag : "?",
+                 g_dma1->ZDMA_CH_ISR, g_dma1->ZDMA_CH_CTRL2, polls);
+            return false;
+        }
+        ++polls;
+        if ((polls & 0x3FF) == 0) {
+            sched_yield();
+        }
+    }
+}
+
+// Dual-port split of one tile: P row pairs, even pairs first (port 1), then odd pairs (port 2).
+static void fpga_dual_weight_split_bytes(const fpga_tile_job_t & job, size_t * even_bytes, size_t * odd_bytes) {
+    const size_t P          = job.rows > 0 ? ((size_t) job.rows + 1U) / 2U : 0U;
+    const size_t pair_bytes = job.group_beats > 0 ? (size_t) job.group_beats * 32U : 0U;
+    *even_bytes             = ((P + 1U) / 2U) * pair_bytes;
+    *odd_bytes              = (P / 2U) * pair_bytes;
+}
+
+// Even row pairs (plus extra, e.g. SCALE) go out as one channel-0 chain, odd pairs on channel 1, at once.
+// Returns only after both channels are idle, so the caller may restore REG_BANK afterwards.
+static bool fpga_dual_weight_transfer(const fpga_tile_job_t & job, const fpga_dma_seg_t * extra,
+                                      size_t extra_count, const char * tag, const fpga_dma_poll_hook_t * hook) {
+    size_t even_bytes = 0U, odd_bytes = 0U;
+    fpga_dual_weight_split_bytes(job, &even_bytes, &odd_bytes);
+    if (!g_dual_weight_enabled || !g_dma1 || even_bytes + odd_bytes != job.weight_bytes || even_bytes == 0U ||
+        even_bytes > DUAL_WINDOW_BYTES || odd_bytes > DUAL_WINDOW_BYTES || 1U + extra_count > ZDMA_CHAIN_MAX ||
+        (extra_count > 0U && !extra)) {
+        LOGE("DUAL_WEIGHT transfer rejected tag=%s job=%u tile=%u enabled=%d weight_bytes=%zu even_bytes=%zu "
+             "odd_bytes=%zu extra=%zu",
+             tag ? tag : "?", job.job_id, job.tile_id, g_dual_weight_enabled ? 1 : 0, job.weight_bytes, even_bytes,
+             odd_bytes, extra_count);
+        return false;
+    }
+    if (odd_bytes > 0U) {
+        const fpga_bw_channel_t ch1 = { g_dma1, DDR_BASE_PHYS + (uint64_t) job.weight_src_off + even_bytes,
+                                        DUAL_P2_ODD_PHYS };
+        if (!fpga_p2_ddr_sync(job.weight_src_off + (uint32_t) even_bytes, odd_bytes, false, tag) ||
+            !fpga_bw_launch(ch1, (uint32_t) odd_bytes)) {
+            LOGE("DUAL_WEIGHT ch1 start failed tag=%s job=%u tile=%u odd_bytes=%zu", tag ? tag : "?", job.job_id,
+                 job.tile_id, odd_bytes);
+            return false;
+        }
+    }
+    fpga_dma_seg_t segs[ZDMA_CHAIN_MAX];
+    segs[0] = { DDR_BASE_PHYS + (uint64_t) job.weight_src_off, LMM_BASE_PHYS + (uint64_t) WEIGHT_EVEN_IP_OFF,
+                even_bytes, 4U };
+    for (size_t i = 0U; i < extra_count; ++i) {
+        segs[1U + i] = extra[i];
+    }
+    const bool ch0_ok = fpga_dma_chain(segs, 1U + extra_count, tag, hook);
+    bool       ch1_ok = true;
+    if (odd_bytes > 0U) {
+        const long long w0 = now_us();
+        ch1_ok             = fpga_dma1_wait(tag, (uint32_t) odd_bytes);
+        g_dual_ch1_tail_us += now_us() - w0;
+    }
+    if (!ch0_ok || !ch1_ok) {
+        return false;
+    }
+    const uint32_t rejects    = vpu_rd32(REG_DUAL_P2_REJECTS);
+    const uint32_t collisions = vpu_rd32(REG_DUAL_COLLISIONS);
+    if (rejects != g_dual_hw_base[2] || collisions != g_dual_hw_base[3]) {
+        LOGE("DUAL_WEIGHT_HW_REJECT job=%u tile=%u p2_rejects=%u collisions=%u", job.job_id, job.tile_id,
+             rejects - g_dual_hw_base[2], collisions - g_dual_hw_base[3]);
+        return false;
+    }
+    ++g_dual_transfers;
+    g_dual_even_bytes += even_bytes;
+    g_dual_odd_bytes += odd_bytes;
     return true;
 }
 
@@ -3964,6 +4174,12 @@ static void fpga_host_offload_configure() {
     g_zdma_chain_scale_consumed        = 0;
     g_zdma_chain_bytes                 = 0;
     g_zdma_chain_total_byte_errors     = 0;
+    g_dual_transfers                   = 0;
+    g_dual_ch1_tail_us                 = 0;
+    g_dual_even_bytes                  = 0;
+    g_dual_odd_bytes                   = 0;
+    g_dual_was_enabled                 = false;
+    for (uint32_t & v : g_dual_hw_final) v = 0U;
     g_p2_cycle_count                   = 0;
     for (int i = 0; i < P2CP_COUNT; ++i) g_p2_cycle_us[i] = 0;
     fpga_q8_pack_set_pair_stores(k_fpga_pair_mem_ops);
@@ -4710,6 +4926,85 @@ static bool fpga_weight_layout_host_self_test(void) {
         "  Quy tắc xuất dữ liệu = hàng logic theo pair major, đệm zero cho hàng lẻ\n"
         "  Công thức ánh xạ = index=((row>>1)*group_beats+beat)*2+(row&1)");
     return true;
+}
+
+// Checks the split (even pairs, then odd pairs) packer output against the dual-port beat index.
+static bool fpga_dual_weight_layout_self_test_run(void) {
+    static const int k_rows[]   = {1, 2, 3, 5, 255, 256};
+    static const int k_blocks[] = {1, 54, 64};
+    for (const int rows : k_rows) {
+        for (const int group_blocks : k_blocks) {
+            const int    group_beats = group_blocks * VPU_BLOCK_BEATS;
+            const size_t P           = ((size_t) rows + 1U) / 2U;
+            const size_t pair_bytes  = (size_t) group_beats * 32U;
+            const size_t even_bytes  = ((P + 1U) / 2U) * pair_bytes;
+            const size_t total_bytes = P * pair_bytes;
+            const size_t total_words = total_bytes / sizeof(uint32_t);
+
+            std::vector<block_q8_0_t> src((size_t) rows * (size_t) group_blocks);
+            for (int row = 0; row < rows; ++row) {
+                for (int block = 0; block < group_blocks; ++block) {
+                    block_q8_0_t & b = src[(size_t) row * (size_t) group_blocks + (size_t) block];
+                    b.d = 0;
+                    for (int l = 0; l < VPU_QK8_0; ++l) {
+                        b.qs[l] = (int8_t) ((row * 131 + block * 17 + l * 7 + 3) & 0xFF);
+                    }
+                }
+            }
+            ggml_tensor t = {};
+            t.nb[1] = (size_t) group_blocks * sizeof(block_q8_0_t);
+
+            std::vector<uint32_t> split_words(total_words, 0xA5A5A5A5U);
+            std::vector<uint32_t> p3_words(total_words, 0x5A5A5A5AU);
+            std::vector<uint16_t> p3_scale((size_t) rows * (size_t) group_blocks, 0U);
+            size_t w0 = 0, w1 = 0, w2 = 0, s2 = 0;
+            if (!fpga_pack_direct_weight_pair_range(split_words.data(), &t, src.data(), 0, 0, rows, group_blocks,
+                                                    group_beats, 0U, P / 2U, false, &w0) ||
+                !fpga_pack_direct_weight_pair_range(split_words.data(), &t, src.data(), 0, 0, rows, group_blocks,
+                                                    group_beats, P / 2U, P, false, &w1) ||
+                !fpga_pack_direct_weight_p3scale_pair_range(p3_words.data(), p3_scale.data(), &t, src.data(), 0, 0,
+                                                            rows, group_blocks, group_beats, 0U, P, false, &w2,
+                                                            &s2) ||
+                w0 + w1 != total_words || w2 != total_words) {
+                LOGE("DUAL_LAYOUT_SELFTEST_FAIL reason=pack rows=%d group_blocks=%d", rows, group_blocks);
+                return false;
+            }
+            const uint8_t * const split_bytes = reinterpret_cast<const uint8_t *>(split_words.data());
+            if (memcmp(split_bytes, p3_words.data(), total_bytes) != 0) {
+                LOGE("DUAL_LAYOUT_SELFTEST_FAIL reason=packer_mismatch rows=%d group_blocks=%d", rows, group_blocks);
+                return false;
+            }
+            static const uint8_t zero16[16] = {};
+            for (size_t r = 0; r < 2U * P; ++r) {
+                for (size_t b = 0; b < (size_t) group_beats; ++b) {
+                    const size_t P_r  = r >> 1U;
+                    const size_t q    = P_r >> 1U;
+                    const size_t i    = (q * (size_t) group_beats + b) * 2U + (r & 1U);
+                    const size_t base = (P_r & 1U) ? even_bytes : 0U;
+                    const uint8_t * want = zero16;
+                    if (r < (size_t) rows) {
+                        want = reinterpret_cast<const uint8_t *>(src[r * (size_t) group_blocks + (b >> 1U)].qs) +
+                               (b & 1U) * 16U;
+                    }
+                    if (i * 16U >= DUAL_WINDOW_BYTES || base + i * 16U + 16U > total_bytes ||
+                        memcmp(split_bytes + base + i * 16U, want, 16U) != 0) {
+                        LOGE("DUAL_LAYOUT_SELFTEST_FAIL reason=beat rows=%d group_blocks=%d row=%zu beat=%zu index=%zu",
+                             rows, group_blocks, r, b, i);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool fpga_dual_weight_layout_self_test(void) {
+    const bool saved = fpga_q8_pack_split_pairs_enabled();
+    fpga_q8_pack_set_split_pairs(true);
+    const bool ok = fpga_dual_weight_layout_self_test_run();
+    fpga_q8_pack_set_split_pairs(saved);
+    return ok;
 }
 
 // ===== 9. Residency =====
@@ -5470,7 +5765,11 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
 
     const long long dma_weight0       = now_us();
     vpu_select_banks(job.bank, job.bank);
-    if (weight_dma_needed &&
+    if (weight_dma_needed && g_dual_weight_enabled) {
+        if (!fpga_dual_weight_transfer(job, nullptr, 0U, "WEIGHT", nullptr)) {
+            return false;
+        }
+    } else if (weight_dma_needed &&
         !fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.weight_src_off, LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE,
                        job.weight_bytes, "WEIGHT")) {
         return false;
@@ -5886,16 +6185,20 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
         // The running job locks only its own PARAM bank, so the idle bank can take SCALE with the WEIGHT.
         with_scale = g_zdma_chain_scale && job.p3_split_scale && job.scale_bytes > 0U &&
                      job.scale_bytes <= P3_BANK_BYTES;
-        const size_t weight_segs = (job.weight_bytes + g_zdma_max_transfer_bytes - 1U) / g_zdma_max_transfer_bytes;
-        if (weight_segs + (with_scale ? 1U : 0U) > ZDMA_CHAIN_MAX) {
-            LOGE("P2 WEIGHT prefetch chain too long job=%u tile=%u weight_bytes=%zu scale=%d max=%zu", job.job_id,
-                 job.tile_id, job.weight_bytes, with_scale ? 1 : 0, ZDMA_CHAIN_MAX);
-            return false;
-        }
-        for (size_t off = 0U; off < job.weight_bytes; off += g_zdma_max_transfer_bytes) {
-            segs[seg_count++] = { DDR_BASE_PHYS + (uint64_t) job.weight_src_off + off,
-                                  LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE + off,
-                                  std::min(g_zdma_max_transfer_bytes, job.weight_bytes - off), 4U };
+        // Dual port: fpga_dual_weight_transfer() adds the even WEIGHT half, so segs holds only SCALE.
+        if (!g_dual_weight_enabled) {
+            const size_t weight_segs =
+                (job.weight_bytes + g_zdma_max_transfer_bytes - 1U) / g_zdma_max_transfer_bytes;
+            if (weight_segs + (with_scale ? 1U : 0U) > ZDMA_CHAIN_MAX) {
+                LOGE("P2 WEIGHT prefetch chain too long job=%u tile=%u weight_bytes=%zu scale=%d max=%zu",
+                     job.job_id, job.tile_id, job.weight_bytes, with_scale ? 1 : 0, ZDMA_CHAIN_MAX);
+                return false;
+            }
+            for (size_t off = 0U; off < job.weight_bytes; off += g_zdma_max_transfer_bytes) {
+                segs[seg_count++] = { DDR_BASE_PHYS + (uint64_t) job.weight_src_off + off,
+                                      LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE + off,
+                                      std::min(g_zdma_max_transfer_bytes, job.weight_bytes - off), 4U };
+            }
         }
         if (with_scale) {
             segs[seg_count++] = { DDR_BASE_PHYS + (uint64_t) job.scale_src_off,
@@ -5903,7 +6206,12 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
                                       (uint64_t) (job.bank & 1) * P3_BANK_BYTES,
                                   job.scale_bytes, 2U };
         }
-        seg_bytes = (uint64_t) job.weight_bytes + (with_scale ? (uint64_t) job.scale_bytes : 0U);
+        size_t ch0_weight_bytes = job.weight_bytes;
+        if (g_dual_weight_enabled) {
+            size_t odd_bytes = 0U;
+            fpga_dual_weight_split_bytes(job, &ch0_weight_bytes, &odd_bytes);
+        }
+        seg_bytes = (uint64_t) ch0_weight_bytes + (with_scale ? (uint64_t) job.scale_bytes : 0U);
     }
     const uint32_t want_pre  = (uint32_t) (job.bank & 1) | ((uint32_t) run_bank << 1);
     const uint32_t want_post = (uint32_t) run_bank | ((uint32_t) run_bank << 1);
@@ -5919,7 +6227,9 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
     const fpga_dma_poll_hook_t * const poll_hook =
         (read_ctx && (read_ctx->job || read_ctx->host_work)) ? &hook : nullptr;
     const long long t0 = now_us();
-    const bool dma_ok = g_zdma_chain_enabled ?
+    const bool dma_ok = g_dual_weight_enabled ?
+        fpga_dual_weight_transfer(job, segs, seg_count, "PREFETCH_W", poll_hook) :
+        g_zdma_chain_enabled ?
         fpga_dma_chain(segs, seg_count, "PREFETCH_W", poll_hook) :
         fpga_dma_copy(DDR_BASE_PHYS + (uint64_t) job.weight_src_off,
                       LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE, job.weight_bytes, "PREFETCH_W", poll_hook);
@@ -5936,7 +6246,8 @@ static bool fpga_p2_weight_prefetch_dma(fpga_p2_dma_pipeline_lookahead_t & ready
     job.scale_prefetched  = with_scale;
     if (g_zdma_chain_enabled) {
         ++g_zdma_chain_jobs;
-        g_zdma_chain_segments += (long long) seg_count;
+        // Dual port: the even WEIGHT half is one more channel-0 segment besides the extras in segs.
+        g_zdma_chain_segments += (long long) seg_count + (g_dual_weight_enabled ? 1 : 0);
         g_zdma_chain_bytes += seg_bytes;
         if (with_scale) ++g_zdma_chain_scale_prefetched;
     }
@@ -6629,89 +6940,15 @@ static double fpga_mem_probe_gbps(volatile uint8_t * region, size_t bytes, int k
 }
 #endif
 
-// ZDMA channel 1 is used by this probe only, never by a matmul.
-#define DMA1_BASE_PHYS 0x00000000fd510000LL
-static constexpr uint32_t FPGA_BW_CTRL0_NORMAL    = 0x00000080;  // same value as fpga_dma_init()
-static constexpr uint32_t FPGA_BW_CTRL0_READ_ONLY = 0x000000A0;  // plus XZDMA_CTRL0_RDONLY_MASK
 static constexpr int      FPGA_BW_DUAL_REPS       = 512;         // per channel, about 28 ms at 4.8 GB/s
-
-struct fpga_bw_channel_t {
-    volatile dma_ctrl * regs;
-    uint64_t            src, dst;
-};
-
-// Returns nullptr when channel 1 is mapped and idle, else the reason. Nothing is written here.
-static const char * fpga_bw_open_dma1(volatile dma_ctrl ** regs, int * fd) {
-    std::string dev, name, uio;
-    size_t      bytes  = 0;
-    uint64_t    offset = 0;
-    if (!find_uio_device_by_addr(DMA1_BASE_PHYS, "dma-controller", &dev, &bytes, &name) || bytes != DMA_MMAP_SIZE ||
-        !uio_name_from_dev_path(dev, &uio) || !parse_uio_map_offset(uio, &offset) || offset != 0U) {
-        return "dma1_uio_not_found";
-    }
-    *fd = open(dev.c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
-    if (*fd < 0) {
-        return "dma1_open_failed";
-    }
-    if (flock(*fd, LOCK_EX | LOCK_NB) != 0) {
-        return "dma1_locked_by_other_process";
-    }
-    void * map = mmap(nullptr, DMA_MMAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, *fd, 0);
-    if (map == MAP_FAILED) {
-        return "dma1_mmap_failed";
-    }
-    *regs = static_cast<volatile dma_ctrl *>(map);
-    return ((*regs)->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U ? "dma1_already_enabled" : nullptr;
-}
-
-// Same transfer settings as fpga_dma_init(), with all interrupts disabled. fpga_bw_launch() writes the
-// descriptors and clears TOTAL_BYTE before every transfer.
-static void fpga_bw_init_dma1(volatile dma_ctrl * c) {
-    c->ZDMA_ERR_CTRL        = 0x00000001;
-    c->ZDMA_CH_ISR          = ZDMA_ISR_CLEAR_ALL;
-    c->ZDMA_CH_IDS          = 0x00000FFF;
-    c->ZDMA_CH_CTRL0        = FPGA_BW_CTRL0_NORMAL;
-    c->ZDMA_CH_CTRL1        = 0x000003FF;
-    c->ZDMA_CH_FCI          = 0x00000000;
-    c->ZDMA_CH_DATA_ATTR    = ZDMA_DATA_ATTR_AXCACHE;
-    c->ZDMA_CH_DSCR_ATTR    = 0x00000000;
-    c->ZDMA_CH_RATE_CTRL    = 0x00000000;
-    c->ZDMA_CH_IRQ_SRC_ACCT = 0x00000000;
-    c->ZDMA_CH_IRQ_DST_ACCT = 0x00000000;
-    mmio_fence();
-}
-
-static bool fpga_bw_launch(const fpga_bw_channel_t & ch, uint32_t bytes) {
-    volatile dma_ctrl * c     = ch.regs;
-    const uint32_t      total = c->ZDMA_CH_TOTAL_BYTE;
-    if (total != 0U) {
-        c->ZDMA_CH_TOTAL_BYTE = total;
-    }
-    c->ZDMA_CH_ISR = ZDMA_ISR_CLEAR_ALL;
-    mmio_fence();
-    const long long t0 = monotonic_now_us();
-    while ((c->ZDMA_CH_ISR & (ZDMA_ISR_DMA_DONE | ZDMA_ISR_ERROR_MASK)) != 0U) {
-        if (monotonic_now_us() - t0 > g_dma_timeout_us) {
-            return false;
-        }
-    }
-    zdma_set_addr(&c->ZDMA_CH_SRC_DSCR_WORD0, &c->ZDMA_CH_SRC_DSCR_WORD1, ch.src);
-    c->ZDMA_CH_SRC_DSCR_WORD2 = bytes;
-    c->ZDMA_CH_SRC_DSCR_WORD3 = 0U;
-    zdma_set_addr(&c->ZDMA_CH_DST_DSCR_WORD0, &c->ZDMA_CH_DST_DSCR_WORD1, ch.dst);
-    c->ZDMA_CH_DST_DSCR_WORD2 = bytes;
-    c->ZDMA_CH_DST_DSCR_WORD3 = 0U;
-    mmio_fence();
-    c->ZDMA_CH_CTRL2 = ZDMA_CTRL2_START;
-    mmio_fence();
-    return true;
-}
 
 // Runs FPGA_BW_DUAL_REPS transfers on each channel at once. Returns the summed GB/s, or 0 on failure.
 // On return every channel is idle and back in normal mode.
-static double fpga_bw_run(const fpga_bw_channel_t * ch, int count, uint32_t bytes, uint32_t ctrl0) {
-    int  left[2] = { FPGA_BW_DUAL_REPS, FPGA_BW_DUAL_REPS };
-    bool ok      = true;
+static double fpga_bw_run(const fpga_bw_channel_t * ch, int count, uint32_t bytes, uint32_t ctrl0,
+                          double * per_ch_gbps = nullptr) {
+    int       left[2] = { FPGA_BW_DUAL_REPS, FPGA_BW_DUAL_REPS };
+    long long t_end[2] = { 0, 0 };
+    bool      ok      = true;
     for (int i = 0; i < count; ++i) {
         ch[i].regs->ZDMA_CH_CTRL0 = ctrl0;
     }
@@ -6733,6 +6970,7 @@ static double fpga_bw_run(const fpga_bw_channel_t * ch, int count, uint32_t byte
                 ok = false;
             } else if ((isr & ZDMA_ISR_DMA_DONE) != 0U && (ctrl2 & ZDMA_CTRL2_EN) == 0U) {
                 if (--left[i] == 0) {
+                    t_end[i] = monotonic_now_us();
                     --active;
                 } else {
                     ok = fpga_bw_launch(ch[i], bytes);
@@ -6755,11 +6993,24 @@ static double fpga_bw_run(const fpga_bw_channel_t * ch, int count, uint32_t byte
             fpga_fatal("BW_DUAL: ZDMA CTRL0 did not return to normal mode");
         }
     }
+    if (per_ch_gbps) {
+        for (int i = 0; i < count; ++i) {
+            const long long ch_us = t_end[i] - t0;
+            per_ch_gbps[i] = ok && ch_us > 0 ? (double) bytes * FPGA_BW_DUAL_REPS / (double) ch_us / 1000.0 : 0.0;
+        }
+    }
     return ok && us > 0 ? (double) bytes * FPGA_BW_DUAL_REPS * count / (double) us / 1000.0 : 0.0;
 }
 
+// WEIGHT-port runs of the probe, in GB/s; printed as BW_WEIGHT_PORTS.
+struct fpga_bw_ports_t {
+    double       w = 0.0, wc = 0.0, wc_w = 0.0, wc_c = 0.0;
+    const char * wc_copy = "not_run";
+    double       p1 = 0.0, p2 = 0.0, p12 = 0.0, p12_p1 = 0.0, p12_p2 = 0.0;
+};
+
 // Four disjoint 256 KiB quarters of the two WEIGHT staging slots: src0, src1, dst0, dst1.
-static const char * fpga_bw_measure_dual(volatile dma_ctrl * dma1, fpga_bw_dual_t * out) {
+static const char * fpga_bw_measure_dual(volatile dma_ctrl * dma1, fpga_bw_dual_t * out, fpga_bw_ports_t * ports) {
     const uint32_t bytes = P2_PIPELINE_WEIGHT_SLOT_BYTES / 2U;
     static_assert(P2_PIPELINE_WEIGHT_SLOT_BYTES / 2U <= FPGA_DEFAULT_ZDMA_MAX_TRANSFER_BYTES,
                   "dual probe transfer exceeds the per-descriptor ZDMA cap");
@@ -6801,30 +7052,70 @@ static const char * fpga_bw_measure_dual(volatile dma_ctrl * dma1, fpga_bw_dual_
             return "copied_data_mismatch";
         }
     }
+
+    // WEIGHT port runs: channel 0 into the IP, alone and next to a channel-1 DDR copy.
+    configure_vpu(VPU_DEFAULT_ROWS, VPU_DEFAULT_BEATS, VPU_MODE_PACKED_Q8);
+    vpu_select_banks(0, 0);
+    const fpga_bw_channel_t w_ch[2] = { { g_dma, src, LMM_BASE_PHYS + (uint64_t) WEIGHT_BASE }, ch[1] };
+    double                  per[2]  = {};
+    ports->w = fpga_bw_run(&w_ch[0], 1, bytes, FPGA_BW_CTRL0_NORMAL);
+    const size_t half = words / 2U;
+    for (size_t i = 0; i < half; ++i) {
+        mem[words + half + i] = 0U;
+    }
+    mmio_fence();
+    ports->wc   = fpga_bw_run(w_ch, 2, bytes, FPGA_BW_CTRL0_NORMAL, per);
+    ports->wc_w = per[0];
+    ports->wc_c = per[1];
+    mmio_fence();
+    ports->wc_copy = "ok";
+    for (size_t i = 0; i < half; ++i) {
+        if (mem[words + half + i] != (half + i + 1U) * 0x9E3779B97F4A7C15ULL) {
+            ports->wc_copy = "mismatch";
+            break;
+        }
+    }
+    if (g_dual_weight_enabled) {
+        const fpga_bw_channel_t p_ch[2] = { { g_dma, src, LMM_BASE_PHYS + (uint64_t) WEIGHT_EVEN_IP_OFF },
+                                            { dma1, src + bytes, DUAL_P2_ODD_PHYS } };
+        ports->p1     = fpga_bw_run(&p_ch[0], 1, bytes, FPGA_BW_CTRL0_NORMAL);
+        ports->p2     = fpga_bw_run(&p_ch[1], 1, bytes, FPGA_BW_CTRL0_NORMAL);
+        ports->p12    = fpga_bw_run(p_ch, 2, bytes, FPGA_BW_CTRL0_NORMAL, per);
+        ports->p12_p1 = per[0];
+        ports->p12_p2 = per[1];
+    }
     return nullptr;
 }
 
 static void fpga_bandwidth_dual_probe(void) {
-    volatile dma_ctrl * dma1   = nullptr;
+    // The dual weight port already owns channel 1: reuse it and leave it open.
+    const bool          shared = g_dma1 != nullptr;
+    volatile dma_ctrl * dma1   = shared ? g_dma1 : nullptr;
     int                 fd     = -1;
     fpga_bw_dual_t      result = {};
-    result.note = fpga_bw_open_dma1(&dma1, &fd);
+    fpga_bw_ports_t     ports  = {};
+    result.note = shared ? nullptr : fpga_bw_open_dma1(&dma1, &fd);
     if (!result.note) {
         if (!zdma_wait_channel_disabled("BW_DUAL", "before_probe")) {
             fpga_fatal("BW_DUAL: channel 0 is not idle");
         }
         fpga_bw_init_dma1(dma1);
-        result.note = fpga_bw_measure_dual(dma1, &result);
+        result.note = fpga_bw_measure_dual(dma1, &result, &ports);
         dma1->ZDMA_CH_ISR = ZDMA_ISR_CLEAR_ALL;
         mmio_fence();
     }
-    if (dma1) {
+    if (!shared && dma1) {
         munmap(const_cast<dma_ctrl *>(dma1), DMA_MMAP_SIZE);
     }
-    if (fd >= 0) {
+    if (!shared && fd >= 0) {
         close(fd);
     }
     fpga_bw_set_dual_probe(result);
+    fpga_log_line(true, "BW_WEIGHT_PORTS", true,
+                  "w=%.2f c=%.2f wc=%.2f wc_w=%.2f wc_c=%.2f wc_copy=%s dual=%d p1=%.2f p2=%.2f p12=%.2f "
+                  "p12_p1=%.2f p12_p2=%.2f",
+                  ports.w, result.copy_gbps[1], ports.wc, ports.wc_w, ports.wc_c, ports.wc_copy,
+                  g_dual_weight_enabled ? 1 : 0, ports.p1, ports.p2, ports.p12, ports.p12_p1, ports.p12_p2);
 }
 
 // FPGA_BW_REPORT only: copies WEIGHT staging slot 0 to slot 1 to time ZDMA without the IP port.
@@ -6851,6 +7142,151 @@ static void fpga_bandwidth_start(void) {
     const long long us = monotonic_now_us() - t0;
     fpga_bw_set_dma_probe(us > 0 ? (double) bytes * REPS / (double) us / 1000.0 : 0.0);
     fpga_bandwidth_dual_probe();
+}
+
+// FPD_SLCR AFI_FS: read once at start-up, never written, never kept mapped.
+static constexpr uint64_t FPD_SLCR_AFI_FS_PHYS = 0x00000000FD615000ULL;
+
+static bool fpga_read_afi_fs(uint32_t * value) {
+    *value       = 0U;
+    const int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    void * map = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, (off_t) FPD_SLCR_AFI_FS_PHYS);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    *value = *static_cast<volatile uint32_t *>(map);
+    munmap(map, 4096);
+    close(fd);
+    return true;
+}
+
+static void fpga_dual_weight_read_counters(uint32_t (&out)[4]) {
+    out[0] = vpu_rd32(REG_DUAL_P1_EVEN_BEATS);
+    out[1] = vpu_rd32(REG_DUAL_P2_BEATS);
+    out[2] = vpu_rd32(REG_DUAL_P2_REJECTS);
+    out[3] = vpu_rd32(REG_DUAL_COLLISIONS);
+}
+
+static void fpga_dual_weight_close_dma1(void) {
+    if (g_dma1) {
+        munmap(const_cast<dma_ctrl *>(g_dma1), DMA_MMAP_SIZE);
+    }
+    if (g_dma1_fd >= 0) {
+        close(g_dma1_fd);
+    }
+    g_dma1    = nullptr;
+    g_dma1_fd = -1;
+}
+
+// Runs the dual-port start-up checks. Returns "ok" or the reason; delta[] is set once the counters were read.
+static const char * fpga_dual_weight_init_run(uint32_t spu_caps, uint32_t * afi_fs, uint32_t (&delta)[4]) {
+    const char * env = getenv("FPGA_DUAL_WEIGHT");
+    if (env && strcmp(env, "0") == 0) {
+        return "disabled_by_env";
+    }
+    if (env && strcmp(env, "1") != 0) {
+        fpga_fatal("FPGA_DUAL_WEIGHT must be unset, 0 or 1 (got \"%s\")", env);
+    }
+    if ((spu_caps & SPU_CAP_DUAL_WEIGHT_PORT) == 0U) {
+        return "cap_missing";
+    }
+    if (!g_zdma_chain_enabled) {
+        return "chain_disabled";
+    }
+    if (!fpga_read_afi_fs(afi_fs)) {
+        return "afi_fs_unreadable";
+    }
+    if (((*afi_fs >> 10U) & 3U) != 2U) {  // DW_SS1_SEL: HPM1 data width, 2 = 128 bit
+        return "hpm1_not_128bit";
+    }
+    const char * open_reason = fpga_bw_open_dma1(&g_dma1, &g_dma1_fd);
+    if (open_reason) {
+        return open_reason;
+    }
+    fpga_bw_init_dma1(g_dma1);
+
+    configure_vpu(VPU_DEFAULT_ROWS, VPU_DEFAULT_BEATS, VPU_MODE_PACKED_Q8);
+    vpu_select_banks(0, 0);
+    uint32_t before[4] = {}, after[4] = {};
+    fpga_dual_weight_read_counters(before);
+
+    const uint32_t            bytes = DUAL_WINDOW_BYTES;
+    volatile uint32_t * const pat   = ddr_checked_u32_ptr(WEIGHT_BASE, bytes);
+    for (uint32_t i = 0U; i < bytes / sizeof(uint32_t); ++i) {
+        pat[i] = fpga_dma_chain_test_word(i);
+    }
+    const uint64_t src = DDR_BASE_PHYS + (uint64_t) WEIGHT_BASE;
+    const uint64_t p1  = LMM_BASE_PHYS + (uint64_t) WEIGHT_EVEN_IP_OFF;
+    bool           ok  = fpga_p2_ddr_sync(WEIGHT_BASE, bytes, false, "DUAL_SELFTEST");
+
+    // Small write first: 16 beats on each port.
+    const fpga_bw_channel_t ch1 = { g_dma1, src, DUAL_P2_ODD_PHYS };
+    if (ok) {
+        ok = fpga_bw_launch(ch1, 256U) && fpga_dma1_wait("DUAL_SELFTEST", 256U);
+    }
+    if (ok) {
+        ok = fpga_dma_copy(src, p1, 256U, "DUAL_SELFTEST");
+    }
+    // Full windows, both channels at once.
+    if (ok && fpga_bw_launch(ch1, bytes)) {
+        const bool ch0_ok = fpga_dma_copy(src, p1, bytes, "DUAL_SELFTEST");
+        const bool ch1_ok = fpga_dma1_wait("DUAL_SELFTEST", bytes);
+        ok                = ch0_ok && ch1_ok;
+    } else {
+        ok = false;
+    }
+
+    fpga_dual_weight_read_counters(after);
+    for (int i = 0; i < 4; ++i) {
+        delta[i] = after[i] - before[i];
+        g_dual_hw_base[i] = after[i];
+    }
+    if (!ok) {
+        return "transfer_failed";
+    }
+    static constexpr uint32_t want_beats = (256U + DUAL_WINDOW_BYTES) / 16U;  // 16400
+    if (delta[0] != want_beats || delta[1] != want_beats || delta[2] != 0U || delta[3] != 0U) {
+        return "counter_mismatch";
+    }
+    return "ok";
+}
+
+// Chooses one or two WEIGHT ports for the whole run, before any pack helper or tile exists.
+static void fpga_dual_weight_init(void) {
+    g_dual_weight_enabled = false;
+    const uint32_t spu_caps  = vpu_rd32(REG_SPU_CAPS);
+    uint32_t       afi_fs    = 0U;
+    uint32_t       delta[4]  = {};
+    const char *   reason    = fpga_dual_weight_init_run(spu_caps, &afi_fs, delta);
+    if (strcmp(reason, "ok") == 0) {
+        g_dual_weight_enabled = true;
+        fpga_q8_pack_set_split_pairs(true);
+    } else {
+        fpga_dual_weight_close_dma1();
+    }
+    fpga_log_line(true, "DUAL_WEIGHT_INIT", true,
+                  "enabled=%d reason=%s spu_caps=0x%08x afi_fs=0x%08x d_p1_even=%u d_p2=%u d_p2_reject=%u "
+                  "d_collision=%u",
+                  g_dual_weight_enabled ? 1 : 0, reason, spu_caps, afi_fs, delta[0], delta[1], delta[2], delta[3]);
+}
+
+// After the bandwidth probe: the model's counters start here. The probe must not have caused rejects.
+static void fpga_dual_weight_capture_base(void) {
+    if (!g_dual_weight_enabled) {
+        return;
+    }
+    uint32_t now[4] = {};
+    fpga_dual_weight_read_counters(now);
+    if (now[2] != g_dual_hw_base[2] || now[3] != g_dual_hw_base[3]) {
+        fpga_fatal("dual weight port rejected writes during the bandwidth probe");
+    }
+    for (int i = 0; i < 4; ++i) {
+        g_dual_hw_base[i] = now[i];
+    }
 }
 
 int fpga_init(void) {
@@ -7203,8 +7639,13 @@ int fpga_init(void) {
     if (!fpga_weight_layout_host_self_test()) {
         fpga_fatal("P2 pair-interleaved padded WEIGHT host self-test failed; refusing all launches");
     }
+    if (!fpga_dual_weight_layout_self_test()) {
+        fpga_fatal("dual weight split layout self-test failed");
+    }
     fpga_dma_profile_log_config();
+    fpga_dual_weight_init();
     fpga_bandwidth_start();
+    fpga_dual_weight_capture_base();
     // The first bounded P2 tile owns all VPU-to-SPU data-plane traffic.
     fpga_p2_init_breadcrumb("phase=data_plane_selftests skipped reason=p2_passive_init");
 
@@ -7280,6 +7721,25 @@ void fpga_cleanup(void) {
             "P2 WEIGHT-pack helper did not stop cleanly during cleanup; DDR/VPU/DMA mappings were intentionally "
             "left owned by the process and no unmap was issued");
     }
+
+    // Dual weight port: drain channel 1, latch the counters while the VPU is still mapped, then release it.
+    if (g_dma1) {
+        const long long d0 = now_us();
+        while ((g_dma1->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U) {
+            if (now_us() - d0 > g_dma_timeout_us) {
+                LOGE("ZDMA ch1 EN remained set during cleanup ctrl2=0x%08x", g_dma1->ZDMA_CH_CTRL2);
+                break;
+            }
+            sched_yield();
+        }
+    }
+    if (g_dual_weight_enabled) {
+        fpga_dual_weight_read_counters(g_dual_hw_final);
+        g_dual_was_enabled = true;
+    }
+    fpga_dual_weight_close_dma1();
+    g_dual_weight_enabled = false;
+    fpga_q8_pack_set_split_pairs(false);
 
     if (g_ddr_map_base && g_ddr_map_base != MAP_FAILED) {
         munmap(g_ddr_map_base, g_ddr_map_size);
@@ -7381,6 +7841,24 @@ void fpga_cleanup(void) {
         "chains=%lld segments=%lld scale_prefetched=%lld scale_consumed=%lld bytes=%llu total_byte_errors=%lld",
         g_zdma_chain_jobs, g_zdma_chain_segments, g_zdma_chain_scale_prefetched, g_zdma_chain_scale_consumed,
         (unsigned long long) g_zdma_chain_bytes, g_zdma_chain_total_byte_errors);
+    {
+        // Counters were latched in cleanup before the VPU unmap; no register is read here.
+        uint32_t hw_delta[4] = {};
+        if (g_dual_was_enabled) {
+            for (int i = 0; i < 4; ++i) {
+                hw_delta[i] = g_dual_hw_final[i] - g_dual_hw_base[i];
+            }
+        }
+        const bool on = g_dual_was_enabled;
+        fpga_log_line(true, "DUAL_WEIGHT", true,
+            "enabled=%d transfers=%lld even_bytes=%llu odd_bytes=%llu hw_p1_even=%u host_p1_even=%u hw_p2=%u "
+            "host_p2=%u p2_rejects=%u collisions=%u ch1_tail_us=%lld",
+            on ? 1 : 0, on ? g_dual_transfers : 0LL, on ? (unsigned long long) g_dual_even_bytes : 0ULL,
+            on ? (unsigned long long) g_dual_odd_bytes : 0ULL, hw_delta[0],
+            on ? (uint32_t) (g_dual_even_bytes / 16U) : 0U, hw_delta[1],
+            on ? (uint32_t) (g_dual_odd_bytes / 16U) : 0U, hw_delta[2], hw_delta[3],
+            on ? g_dual_ch1_tail_us : 0LL);
+    }
     fpga_ip_timer_log();
     fpga_log_line(true, "VOCAB_TAIL", true, "decode_tokens=%lld total_us=%lld avg_us=%lld", g_vocab_tail_tokens,
                   g_vocab_tail_us, g_vocab_tail_tokens > 0 ? g_vocab_tail_us / g_vocab_tail_tokens : 0LL);

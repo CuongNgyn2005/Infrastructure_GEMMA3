@@ -69,3 +69,7 @@ bool fpga_p3_pack_scratch_words(const block_q8_0 * act, int group_blocks,
 // Configure before creating any pack helper; immutable while helpers exist.
 void fpga_q8_pack_set_pair_stores(bool enable);
 bool fpga_q8_pack_pair_stores_enabled(void);
+
+// Dual weight port: even row pairs first, then odd pairs, in one slot. Set before any pack runs.
+void fpga_q8_pack_set_split_pairs(bool enable);
+bool fpga_q8_pack_split_pairs_enabled(void);

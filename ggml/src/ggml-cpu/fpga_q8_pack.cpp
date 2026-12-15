@@ -9,6 +9,7 @@
 namespace {
 
 bool g_pair_stores = false;
+bool g_split_pairs = false;
 
 constexpr int kNumLanes   = 16;
 constexpr int kQk8        = 32;
@@ -81,6 +82,11 @@ static inline const block_q8_0_t * weight_block_from_base(
     return (const block_q8_0_t *) row_base + block;
 }
 
+inline size_t pair_slot(size_t pair, size_t total_pairs, bool split) {
+    if (!split) return pair;
+    return (pair & 1U) ? (total_pairs + 1U) / 2U + (pair >> 1U) : (pair >> 1U);
+}
+
 } // namespace
 
 void fpga_q8_pack_set_pair_stores(bool enable) {
@@ -93,6 +99,10 @@ void fpga_q8_pack_set_pair_stores(bool enable) {
 }
 
 bool fpga_q8_pack_pair_stores_enabled(void) { return g_pair_stores; }
+
+void fpga_q8_pack_set_split_pairs(bool enable) { g_split_pairs = enable; }
+
+bool fpga_q8_pack_split_pairs_enabled(void) { return g_split_pairs; }
 
 bool fpga_pack_direct_weight_pair_range(
     volatile uint32_t *        dst_words,
@@ -107,6 +117,8 @@ bool fpga_pack_direct_weight_pair_range(
     size_t                     pair_end,
     bool                       wide_stores,
     size_t *                   written_words) {
+    const bool   split       = g_split_pairs;
+    const size_t total_pairs = ((size_t) rows + 1U) / 2U;
     const bool pair_stores = wide_stores && g_pair_stores;
     if (pair_stores && ((uintptr_t) dst_words & 15U) != 0U) return false;
     if (!dst_words || (wide_stores && ((uintptr_t) dst_words & (alignof(uint64_t) - 1U)) != 0U) || !src0 ||
@@ -124,10 +136,10 @@ bool fpga_pack_direct_weight_pair_range(
 
     static const int8_t zero_i8x16[kNumLanes] = {};
 
-    volatile uint32_t * out   = dst_words + pair_begin * words_per_pair;
-    size_t              words = 0U;
+    size_t words = 0U;
 
     for (size_t pair = pair_begin; pair < pair_end; ++pair) {
+        volatile uint32_t * out = dst_words + pair_slot(pair, total_pairs, split) * words_per_pair;
         const int even_row = (int) (pair * 2U);
         const int odd_row  = even_row + 1;
 
@@ -167,6 +179,8 @@ bool fpga_pack_direct_weight_scale_pair_range(
     bool                       wide_stores,
     size_t *                   written_weight_words,
     size_t *                   written_scale_entries) {
+    const bool   split       = g_split_pairs;
+    const size_t total_pairs = ((size_t) rows + 1U) / 2U;
     const bool pair_stores = wide_stores && g_pair_stores;
     if (pair_stores && ((uintptr_t) weight_dst_words & 15U) != 0U) return false;
     if (!weight_dst_words || !scale_dst_words ||
@@ -213,10 +227,10 @@ bool fpga_pack_direct_weight_scale_pair_range(
     static const int8_t zero_i8x16[kNumLanes] = {};
     const block_q8_0_t * const activation_blocks =
         static_cast<const block_q8_0_t *>(activation_data_base);
-    volatile uint32_t * out = weight_dst_words + pair_begin * words_per_pair;
     size_t weight_words = 0U;
 
     for (size_t pair = pair_begin; pair < pair_end; ++pair) {
+        volatile uint32_t * out = weight_dst_words + pair_slot(pair, total_pairs, split) * words_per_pair;
         const int even_row = (int) (pair * 2U);
         const int odd_row  = even_row + 1;
         const bool have_odd_row = odd_row < rows;
@@ -342,6 +356,8 @@ bool fpga_pack_direct_weight_p3scale_pair_range(
     bool                       wide_stores,
     size_t *                   written_weight_words,
     size_t *                   written_scale_entries) {
+    const bool   split       = g_split_pairs;
+    const size_t total_pairs = ((size_t) rows + 1U) / 2U;
     const bool pair_stores = wide_stores && g_pair_stores;
     if (pair_stores && ((uintptr_t) weight_dst_words & 15U) != 0U) return false;
     if (!weight_dst_words || !scale_dst_halves ||
@@ -386,9 +402,9 @@ bool fpga_pack_direct_weight_p3scale_pair_range(
     const size_t expected_scale_entries = (last_row - first_row) * group_blocks_size;
 
     static const int8_t zero_i8x16[kNumLanes] = {};
-    volatile uint32_t * out = weight_dst_words + pair_begin * words_per_pair;
     size_t weight_words = 0U;
     for (size_t pair = pair_begin; pair < pair_end; ++pair) {
+        volatile uint32_t * out = weight_dst_words + pair_slot(pair, total_pairs, split) * words_per_pair;
         const int even_row = (int) (pair * 2U);
         const int odd_row = even_row + 1;
         const block_q8_0_t * even_base = weight_block_from_base(src0, weight_data_base, row0 + even_row, k_block0);
