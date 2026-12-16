@@ -2933,6 +2933,211 @@ struct ggml_cplan ggml_graph_plan(
     return cplan;
 }
 
+#ifdef USE_FPGA
+// TASK P0 observability. Both env vars are read once in ggml_cpu_init(), before any graph runs.
+//   FPGA_OP_PROFILE=1: thread 0 adds each node's wall time (compute + the barrier after it) to a
+//                      bucket per op name, decode graphs only; fpga_cleanup() prints the buckets.
+//   FPGA_OP_DUMP=N:    at decode graph N (0-based), writes src0/src1/src2/dst of RMS_NORM, MUL after
+//                      RMS_NORM, ROPE, SOFT_MAX and GLU nodes to FPGA_OP_DUMP_DIR. The dump graph is
+//                      not added to the profile.
+// A decode graph is one whose first RMS_NORM node has src[0]->ne[1] == 1.
+#define FPGA_OP_DUMP_DIR "/tmp/fpga_op_dump"
+
+_Static_assert(GGML_OP_COUNT + GGML_UNARY_OP_COUNT + GGML_GLU_OP_COUNT <= FPGA_OP_PROFILE_MAX_BUCKETS,
+               "one profile bucket per op name");
+
+static bool           g_fpga_op_obs_on     = false;  // FPGA_OP_PROFILE or FPGA_OP_DUMP is set
+static bool           g_fpga_op_profile_on = false;
+static int64_t        g_fpga_op_dump_graph = -1;     // decode graph index to dump, -1 = off
+// Decode graphs finished so far. Thread 0 adds to it after the final barrier, so every thread of
+// the next graph reads the same value; the dump decision and its extra barriers depend on that.
+static _Atomic int64_t g_fpga_op_decode_seen = 0;
+static int64_t        g_fpga_op_profile_graphs   = 0;
+static int64_t        g_fpga_op_graph_total_ns   = 0;
+static int            g_fpga_op_bucket_count     = 0;
+static struct fpga_op_profile_bucket g_fpga_op_buckets[FPGA_OP_PROFILE_MAX_BUCKETS];
+static bool           g_fpga_op_dump_dir_ok      = false;
+static int            g_fpga_op_dump_seq         = 0;
+static char           g_fpga_op_dump_prefix[320] = "";  // path prefix of the node being dumped
+
+static void fpga_op_obs_read_env(void) {
+    const char * prof = getenv("FPGA_OP_PROFILE");
+    const char * dump = getenv("FPGA_OP_DUMP");
+    g_fpga_op_profile_on = prof != NULL && strcmp(prof, "1") == 0;
+    if (dump != NULL && dump[0] != '\0') {
+        char *          end = NULL;
+        const long long v   = strtoll(dump, &end, 10);
+        if (*end == '\0' && v >= 0) {
+            g_fpga_op_dump_graph = v;
+        } else {
+            fprintf(stderr, "[OP_DUMP] invalid FPGA_OP_DUMP=%s; dump off\n", dump);
+        }
+    }
+    g_fpga_op_obs_on = g_fpga_op_profile_on || g_fpga_op_dump_graph >= 0;
+}
+
+static inline int64_t fpga_op_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000LL + (int64_t) ts.tv_nsec;
+}
+
+static bool fpga_op_graph_is_decode(const struct ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_RMS_NORM) {
+            return node->src[0] != NULL && node->src[0]->ne[1] == 1;
+        }
+    }
+    return false;
+}
+
+static void fpga_op_profile_add(const struct ggml_tensor * node, int64_t ns) {
+    const char * name;
+    switch (node->op) {
+        case GGML_OP_UNARY: name = ggml_unary_op_name(ggml_get_unary_op(node)); break;
+        case GGML_OP_GLU:   name = ggml_glu_op_name(ggml_get_glu_op(node));     break;
+        default:            name = ggml_op_name(node->op);                      break;
+    }
+    int i = 0;
+    while (i < g_fpga_op_bucket_count && g_fpga_op_buckets[i].name != name) {
+        ++i;
+    }
+    if (i == g_fpga_op_bucket_count) {
+        if (i == FPGA_OP_PROFILE_MAX_BUCKETS) {
+            return;  // unreachable: the _Static_assert above bounds the number of names
+        }
+        g_fpga_op_buckets[i].name     = name;
+        g_fpga_op_buckets[i].calls    = 0;
+        g_fpga_op_buckets[i].total_ns = 0;
+        ++g_fpga_op_bucket_count;
+    }
+    g_fpga_op_buckets[i].calls++;
+    g_fpga_op_buckets[i].total_ns += ns;
+}
+
+int fpga_op_profile_get(struct fpga_op_profile_bucket * out, int max_buckets, int64_t * decode_graphs,
+                        int64_t * graph_total_ns) {
+    if (!g_fpga_op_profile_on) {
+        return -1;
+    }
+    const int n = g_fpga_op_bucket_count < max_buckets ? g_fpga_op_bucket_count : max_buckets;
+    for (int i = 0; i < n; ++i) {
+        out[i] = g_fpga_op_buckets[i];
+    }
+    *decode_graphs  = g_fpga_op_profile_graphs;
+    *graph_total_ns = g_fpga_op_graph_total_ns;
+    return n;
+}
+
+static bool fpga_op_dump_wanted(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_ROPE:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_GLU:
+            return true;
+        case GGML_OP_MUL:
+            return node->src[0] != NULL && node->src[0]->op == GGML_OP_RMS_NORM;
+        default:
+            return false;
+    }
+}
+
+// Raw bytes in the tensor's own type, plus one description line in the node's .txt file.
+static void fpga_op_dump_tensor(FILE * txt, const char * role, const struct ggml_tensor * t) {
+    fprintf(txt, "%s name=%s type=%s ne=%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 " nb=%zu,%zu,%zu,%zu", role,
+            t->name, ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->nb[0], t->nb[1], t->nb[2],
+            t->nb[3]);
+    if (!ggml_is_contiguous(t) || t->data == NULL) {
+        fprintf(txt, " skip_noncontig\n");
+        fprintf(stderr, "[OP_DUMP] skip_noncontig %s_%s\n", g_fpga_op_dump_prefix, role);
+        return;
+    }
+    char path[352];
+    snprintf(path, sizeof(path), "%s_%s.bin", g_fpga_op_dump_prefix, role);
+    const size_t bytes = ggml_nbytes(t);
+    FILE *       f     = fopen(path, "wb");
+    bool         ok    = f != NULL && fwrite(t->data, 1, bytes, f) == bytes;
+    if (f != NULL && fclose(f) != 0) {
+        ok = false;
+    }
+    fprintf(txt, " bytes=%zu%s\n", bytes, ok ? "" : " write_error");
+    if (!ok) {
+        fprintf(stderr, "[OP_DUMP] write_error path=%s errno=%d\n", path, errno);
+    }
+}
+
+// Thread 0, before the node runs and while every other thread waits: header and inputs.
+static void fpga_op_dump_srcs(const struct ggml_tensor * node, int node_n) {
+    g_fpga_op_dump_prefix[0] = '\0';
+    if (!g_fpga_op_dump_dir_ok) {
+        return;
+    }
+    char name[96];
+    size_t n = 0;
+    for (; node->name[n] != '\0' && n + 1 < sizeof(name); ++n) {
+        const char c  = node->name[n];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                        c == '_' || c == '.';
+        name[n] = ok ? c : '_';
+    }
+    name[n] = '\0';
+    snprintf(g_fpga_op_dump_prefix, sizeof(g_fpga_op_dump_prefix), FPGA_OP_DUMP_DIR "/%04d_%s_%s",
+             g_fpga_op_dump_seq++, ggml_op_name(node->op), n > 0 ? name : "noname");
+    char path[352];
+    snprintf(path, sizeof(path), "%s.txt", g_fpga_op_dump_prefix);
+    FILE * txt = fopen(path, "w");
+    if (txt == NULL) {
+        fprintf(stderr, "[OP_DUMP] open_failed path=%s errno=%d\n", path, errno);
+        g_fpga_op_dump_prefix[0] = '\0';
+        return;
+    }
+    fprintf(txt, "node=%d op=%s", node_n, ggml_op_name(node->op));
+    if (node->op == GGML_OP_GLU) {
+        fprintf(txt, " glu_op=%s", ggml_glu_op_name(ggml_get_glu_op(node)));
+    }
+    fprintf(txt, " name=%s\nop_params=", node->name);
+    for (int i = 0; i < (int) (GGML_MAX_OP_PARAMS / sizeof(int32_t)); ++i) {
+        fprintf(txt, "%s0x%08x", i > 0 ? "," : "", (uint32_t) node->op_params[i]);
+    }
+    fputc('\n', txt);
+    static const char * const roles[3] = { "src0", "src1", "src2" };
+    for (int s = 0; s < 3; ++s) {
+        if (node->src[s] != NULL) {
+            fpga_op_dump_tensor(txt, roles[s], node->src[s]);
+        }
+    }
+    fclose(txt);
+}
+
+// Thread 0, after the node's barrier and before any thread starts the next node.
+static void fpga_op_dump_dst(const struct ggml_tensor * node) {
+    if (g_fpga_op_dump_prefix[0] == '\0') {
+        return;
+    }
+    char path[352];
+    snprintf(path, sizeof(path), "%s.txt", g_fpga_op_dump_prefix);
+    FILE * txt = fopen(path, "a");
+    if (txt == NULL) {
+        fprintf(stderr, "[OP_DUMP] open_failed path=%s errno=%d\n", path, errno);
+        return;
+    }
+    fpga_op_dump_tensor(txt, "dst", node);
+    fclose(txt);
+}
+
+// Thread 0, after the barrier that follows the node.
+static void fpga_op_after_node(const struct ggml_tensor * node, bool profile, int64_t t0, bool dump) {
+    if (profile) {
+        fpga_op_profile_add(node, fpga_op_now_ns() - t0);
+    }
+    if (dump) {
+        fpga_op_dump_dst(node);
+    }
+}
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -2950,8 +3155,55 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.threadpool=*/ tp,
     };
 
+#ifdef USE_FPGA
+    // TASK P0: with FPGA_OP_PROFILE and FPGA_OP_DUMP unset, the cost is one branch on a cached static here
+    // and one branch on fpga_op_obs per node. fpga_op_dump has the same value in every thread.
+    bool                       fpga_op_decode    = false;
+    bool                       fpga_op_profile   = false;  // thread 0 only
+    bool                       fpga_op_dump      = false;
+    bool                       fpga_op_obs       = false;
+    bool                       fpga_op_node_dump = false;
+    bool                       fpga_op_tail_dump = false;
+    const struct ggml_tensor * fpga_op_tail      = NULL;   // last node, handled after the final barrier
+    int64_t                    fpga_op_graph_t0  = 0;
+    int64_t                    fpga_op_node_t0   = 0;
+    if (g_fpga_op_obs_on && fpga_op_graph_is_decode(cgraph)) {
+        fpga_op_decode  = true;
+        fpga_op_dump    = atomic_load_explicit(&g_fpga_op_decode_seen, memory_order_relaxed) == g_fpga_op_dump_graph;
+        fpga_op_profile = state->ith == 0 && g_fpga_op_profile_on && !fpga_op_dump;
+        fpga_op_obs     = fpga_op_profile || fpga_op_dump;
+        if (state->ith == 0) {
+            if (fpga_op_dump) {
+                g_fpga_op_dump_seq    = 0;
+                g_fpga_op_dump_dir_ok = mkdir(FPGA_OP_DUMP_DIR, 0755) == 0 || errno == EEXIST;
+                if (!g_fpga_op_dump_dir_ok) {
+                    fprintf(stderr, "[OP_DUMP] mkdir_failed dir=%s errno=%d\n", FPGA_OP_DUMP_DIR, errno);
+                }
+            }
+            fpga_op_graph_t0 = fpga_op_now_ns();
+        }
+    }
+#endif
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
+
+#ifdef USE_FPGA
+        if (fpga_op_obs) {
+            // In-place allocation can give dst the memory of a src, and the next node can reuse this
+            // node's memory, so every thread waits while thread 0 copies the inputs and the output.
+            fpga_op_node_dump = fpga_op_dump && fpga_op_dump_wanted(node);
+            if (fpga_op_node_dump) {
+                if (state->ith == 0) {
+                    fpga_op_dump_srcs(node, node_n);
+                }
+                ggml_barrier(state->threadpool);
+            }
+            if (fpga_op_profile) {
+                fpga_op_node_t0 = fpga_op_now_ns();
+            }
+        }
+#endif
 
         ggml_compute_forward(&params, node);
 
@@ -2963,10 +3215,40 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+#ifdef USE_FPGA
+            if (fpga_op_obs) {
+                if (state->ith == 0) {
+                    fpga_op_after_node(node, fpga_op_profile, fpga_op_node_t0, fpga_op_node_dump);
+                }
+                if (fpga_op_node_dump) {
+                    ggml_barrier(state->threadpool);
+                }
+            }
+        } else if (fpga_op_obs) {
+            fpga_op_tail      = node;
+            fpga_op_tail_dump = fpga_op_node_dump;
+#endif
         }
     }
 
     ggml_barrier(state->threadpool);
+
+#ifdef USE_FPGA
+    if (fpga_op_decode && state->ith == 0) {
+        if (fpga_op_tail != NULL) {
+            fpga_op_after_node(fpga_op_tail, fpga_op_profile, fpga_op_node_t0, fpga_op_tail_dump);
+        }
+        if (fpga_op_profile) {
+            g_fpga_op_profile_graphs++;
+            g_fpga_op_graph_total_ns += fpga_op_now_ns() - fpga_op_graph_t0;
+        }
+        if (fpga_op_dump) {
+            fprintf(stderr, "[OP_DUMP] decode_graph=%" PRId64 " dumped_nodes=%d dir=%s\n", g_fpga_op_dump_graph,
+                    g_fpga_op_dump_seq, FPGA_OP_DUMP_DIR);
+        }
+        atomic_fetch_add_explicit(&g_fpga_op_decode_seen, 1, memory_order_relaxed);
+    }
+#endif
 
     return 0;
 }
@@ -3595,6 +3877,9 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+#ifdef USE_FPGA
+        fpga_op_obs_read_env();  // before any graph runs, so every compute thread sees the same values
+#endif
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);

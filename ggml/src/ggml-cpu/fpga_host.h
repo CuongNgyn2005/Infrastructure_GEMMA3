@@ -81,6 +81,17 @@ int fpga_try_matmul_extended(
 
 void fpga_reset_kv_cache(void);
 
+// TASK P0 (FPGA_OP_PROFILE=1): wall time per op over decode graphs, kept by thread 0 in ggml-cpu.c.
+#define FPGA_OP_PROFILE_MAX_BUCKETS 128
+struct fpga_op_profile_bucket {
+    const char * name;      // ggml_op_name, or ggml_unary_op_name / ggml_glu_op_name for UNARY / GLU
+    int64_t      calls;
+    int64_t      total_ns;  // compute plus the barrier after it, seen by thread 0
+};
+// Copies at most max_buckets buckets and returns how many; returns -1 when FPGA_OP_PROFILE is off.
+int fpga_op_profile_get(struct fpga_op_profile_bucket * out, int max_buckets, int64_t * decode_graphs,
+                        int64_t * graph_total_ns);
+
 #ifdef __cplusplus
 }
 #endif

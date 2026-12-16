@@ -7289,6 +7289,71 @@ static void fpga_dual_weight_capture_base(void) {
     }
 }
 
+// TASK P0: read-only board facts for SPU v2. It needs the VPU map to cover 0x450000 and FPCR.FZ (bit 24) = 0.
+// vpu_map_size is the UIO map0 size; vpu_mapped is what this host maps.
+static void fpga_env_info_log(void) {
+    const std::string dev = g_vpu_map_source.substr(0, g_vpu_map_source.find('('));
+    std::string       uio;
+    size_t            advertised    = 0;
+    char              size_text[32] = "na";
+    if (uio_name_from_dev_path(dev, &uio) && parse_uio_map_size(uio, &advertised)) {
+        snprintf(size_text, sizeof(size_text), "0x%zx", advertised);
+    }
+    char fpcr_text[48] = "fpcr=na fz=na";
+#if defined(__aarch64__)
+    uint64_t fpcr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    snprintf(fpcr_text, sizeof(fpcr_text), "fpcr=0x%llx fz=%d", (unsigned long long) fpcr, (int) ((fpcr >> 24) & 1U));
+#endif
+    fpga_log_line(true, "ENV_INFO", true, "vpu_uio=%s vpu_map_size=%s vpu_mapped=0x%zx %s", dev.c_str(), size_text,
+                  g_vpu_map_size, fpcr_text);
+}
+
+// TASK P0 (FPGA_SPU_MMIO_BENCH=1): CPU MMIO cost at SPU_IN (0x300000-0x33FFFF), which neither the host
+// nor the stream uses. Same 128-bit copy pair as P2 residency (ldp/stp q on aarch64). Init only, before any job.
+static void fpga_spu_mmio_bench(void) {
+    const char * env = getenv("FPGA_SPU_MMIO_BENCH");
+    if (env == nullptr || strcmp(env, "1") != 0) {
+        return;
+    }
+    static constexpr uint32_t SPU_IN_BENCH_BASE = 0x00300000;
+    static constexpr uint32_t SPU_IN_BENCH_END  = 0x00340000;
+    static constexpr int      REPS              = 200;
+    static constexpr size_t   FLOATS[2]         = { 1152U, 6912U };
+    const size_t capacity = (size_t) g_spu_word_capacity * 16U;  // SPU local memory words of 16 bytes
+    for (const size_t n : FLOATS) {
+        const size_t bytes = n * sizeof(float);
+        if (bytes > SPU_IN_BENCH_END - SPU_IN_BENCH_BASE || bytes > capacity ||
+            (size_t) SPU_IN_BENCH_BASE + bytes > g_vpu_map_size) {
+            fpga_log_line(true, "SPU_MMIO_BENCH", true, "bytes=%zu skipped=1 spu_word_capacity=%u vpu_mapped=0x%zx",
+                          bytes, g_spu_word_capacity, g_vpu_map_size);
+            continue;
+        }
+        std::vector<uint32_t> pattern(n);
+        for (size_t i = 0; i < n; ++i) {
+            pattern[i] = ((uint32_t) i * 0x9E3779B1U) ^ 0xA5C35A3CU;
+        }
+        const uint8_t *    src = reinterpret_cast<const uint8_t *>(pattern.data());
+        volatile uint8_t * dst = g_vpu + SPU_IN_BENCH_BASE;
+        const long long    t0  = monotonic_now_us();
+        for (int rep = 0; rep < REPS; ++rep) {
+            fpga_p2_residency_store(dst, src, bytes);
+        }
+        mmio_fence();
+        const long long t1    = monotonic_now_us();
+        bool            match = true;
+        for (int rep = 0; rep < REPS; ++rep) {
+            uint8_t actual = 0;
+            if (fpga_p2_residency_mismatch(dst, src, bytes, &actual) != bytes) {
+                match = false;
+            }
+        }
+        const long long t2 = monotonic_now_us();
+        fpga_log_line(true, "SPU_MMIO_BENCH", true, "bytes=%zu write_us_avg=%.2f read_us_avg=%.2f match=%d", bytes,
+                      (double) (t1 - t0) / REPS, (double) (t2 - t1) / REPS, match ? 1 : 0);
+    }
+}
+
 int fpga_init(void) {
     pthread_mutex_lock(&g_mutex);
     const bool dma_mapped = dma_is_mapped();
@@ -7481,6 +7546,7 @@ int fpga_init(void) {
         "p2_abi=0x%08x stream_status=0x%08x",
         limits, caps, spu_caps, g_stream_protocol_version, g_bitstream_id, g_p2_stream_abi_signature,
         g_spu_stream_status);
+    fpga_env_info_log();
     const int limit_rows  = (int) (limits & 0xFFFFU);
     const int limit_beats = (int) ((limits >> 16) & 0xFFFFU);
     if (limit_rows > 0 && limit_rows <= VPU_DEFAULT_ROWS) {
@@ -7555,6 +7621,7 @@ int fpga_init(void) {
     if (!g_spu_q8_scale_stream_supported || !g_vpu_pingpong_supported) {
         fpga_fatal("P3 split-scale requires admitted SPU scale stream and ping-pong banks");
     }
+    fpga_spu_mmio_bench();
     fpga_p3_scratch_mmio_self_test();
     fpga_dma_chain_self_test();
 
@@ -7862,6 +7929,24 @@ void fpga_cleanup(void) {
     fpga_ip_timer_log();
     fpga_log_line(true, "VOCAB_TAIL", true, "decode_tokens=%lld total_us=%lld avg_us=%lld", g_vocab_tail_tokens,
                   g_vocab_tail_us, g_vocab_tail_tokens > 0 ? g_vocab_tail_us / g_vocab_tail_tokens : 0LL);
+    {
+        // TASK P0: decode op profile kept by ggml-cpu.c; prints nothing unless FPGA_OP_PROFILE=1.
+        fpga_op_profile_bucket buckets[FPGA_OP_PROFILE_MAX_BUCKETS];
+        int64_t                graphs   = 0;
+        int64_t                total_ns = 0;
+        const int n = fpga_op_profile_get(buckets, FPGA_OP_PROFILE_MAX_BUCKETS, &graphs, &total_ns);
+        for (int i = 0; i < n; ++i) {
+            if (buckets[i].calls > 0) {
+                fpga_log_line(true, "OP_PROFILE", true, "op=%s calls=%lld total_us=%lld us_per_token=%.1f",
+                              buckets[i].name, (long long) buckets[i].calls, (long long) (buckets[i].total_ns / 1000),
+                              graphs > 0 ? (double) buckets[i].total_ns / 1000.0 / (double) graphs : 0.0);
+            }
+        }
+        if (n >= 0) {
+            fpga_log_line(true, "OP_PROFILE", true, "decode_graphs=%lld graph_total_us_per_token=%.1f",
+                          (long long) graphs, graphs > 0 ? (double) total_ns / 1000.0 / (double) graphs : 0.0);
+        }
+    }
     long long helper_spin_takes = 0, helper_sleep_takes = 0;
     for (int i = 0; i < 3; ++i) {
         helper_spin_takes  += g_p2_pack_workers[i].spin_takes.load(std::memory_order_relaxed);
