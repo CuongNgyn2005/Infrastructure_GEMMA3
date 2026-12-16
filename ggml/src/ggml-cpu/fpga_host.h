@@ -92,6 +92,22 @@ struct fpga_op_profile_bucket {
 int fpga_op_profile_get(struct fpga_op_profile_bucket * out, int max_buckets, int64_t * decode_graphs,
                         int64_t * graph_total_ns);
 
+// TASK P1: RMSNorm(+MUL), RoPE NEOX, Softmax and GEGLU on SPU v2 (fp32).
+struct ggml_cgraph;
+// ops.cpp: the forward RoPE cos/sin cache of a ROPE node at position pos (ne0 floats, {cos, sin} pairs).
+void ggml_cpu_rope_cache_for_node(const struct ggml_tensor * dst, int64_t pos, float * cache);
+// FPGA_SPU_OPS (default 1, "0" = off) and FPGA_SPU_VERIFY=1; read once from the environment.
+int fpga_spu_ops_env_enabled(void);
+int fpga_spu_verify_env_enabled(void);
+// 0 = CPU, 1 = SPU single node, 2 = SPU fused RMS_NORM + next MUL. Pure function of the graph and the env.
+int fpga_spu_node_class(const struct ggml_cgraph * g, int node_n);
+// Thread 0 only. Writes the node's result (the MUL's for class 2) into dst; fatal on any unsupported case.
+void fpga_spu_run_node(const struct ggml_cgraph * g, int node_n);
+// Verify mode: thread 0 runs the SPU into a host scratch copy before the CPU computes the node(s),
+// then compares it bit by bit with dst after the CPU compute.
+void fpga_spu_verify_begin(const struct ggml_cgraph * g, int node_n);
+void fpga_spu_verify_end(const struct ggml_cgraph * g, int node_n);
+
 #ifdef __cplusplus
 }
 #endif

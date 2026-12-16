@@ -6,6 +6,9 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#ifdef USE_FPGA
+#include "fpga_host.h"
+#endif
 
 #include <float.h>
 #include <algorithm>
@@ -6245,6 +6248,40 @@ static void ggml_rope_cache_init(
         theta *= theta_scale;
     }
 }
+
+#ifdef USE_FPGA
+// TASK P1: the cos/sin cache of a forward ROPE node at position pos, parsed and built exactly as
+// ggml_compute_forward_rope_f32 does (same translation unit, same ggml_rope_cache_init).
+extern "C" void ggml_cpu_rope_cache_for_node(const struct ggml_tensor * dst, int64_t pos, float * cache) {
+    const ggml_tensor * src2 = dst->src[2];
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+
+    const int n_dims     = ((const int32_t *) dst->op_params)[1];
+    const int n_ctx_orig = ((const int32_t *) dst->op_params)[4];
+
+    memcpy(&freq_base,   (const int32_t *) dst->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) dst->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) dst->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) dst->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) dst->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) dst->op_params + 10, sizeof(float));
+
+    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+
+    const float * freq_factors = NULL;
+    if (src2 != NULL) {
+        GGML_ASSERT(src2->type == GGML_TYPE_F32);
+        GGML_ASSERT(src2->ne[0] >= n_dims / 2);
+        freq_factors = (const float *) src2->data;
+    }
+
+    ggml_rope_cache_init(pos, freq_scale, freq_factors, corr_dims, dst->ne[0], ext_factor, attn_factor, cache, 1.0f, theta_scale);
+}
+#endif
 
 static void ggml_mrope_cache_init(
      float theta_base_t, float theta_base_h, float theta_base_w, float theta_base_e, int sections[4], bool indep_sects,

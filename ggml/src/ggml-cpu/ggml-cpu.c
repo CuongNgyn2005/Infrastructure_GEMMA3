@@ -2960,6 +2960,20 @@ static bool           g_fpga_op_dump_dir_ok      = false;
 static int            g_fpga_op_dump_seq         = 0;
 static char           g_fpga_op_dump_prefix[320] = "";  // path prefix of the node being dumped
 
+// TASK P1: RMSNorm(+MUL), RoPE, Softmax and GEGLU nodes run on SPU v2 when FPGA_SPU_OPS=1 (default).
+// Both flags are read once in ggml_cpu_init, so every compute thread sees the same values.
+static bool g_fpga_spu_ops_on    = false;
+static bool g_fpga_spu_verify_on = false;
+
+// Thread 0, before its first SPU node: the first decode nodes run before the first mul_mat.
+static void fpga_spu_ensure_init(void) {
+    pthread_once(&g_fpga_once, do_fpga_init);
+    if (!g_fpga_initialized) {
+        fprintf(stderr, "[ERROR] FPGA_SPU_OPS=1 but FPGA init failed; refusing CPU fallback\n");
+        abort();
+    }
+}
+
 static void fpga_op_obs_read_env(void) {
     const char * prof = getenv("FPGA_OP_PROFILE");
     const char * dump = getenv("FPGA_OP_DUMP");
@@ -3167,6 +3181,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_tensor * fpga_op_tail      = NULL;   // last node, handled after the final barrier
     int64_t                    fpga_op_graph_t0  = 0;
     int64_t                    fpga_op_node_t0   = 0;
+    int                        fpga_spu_tail_cls = 0;      // TASK P1: last node's SPU class, verified after the final barrier
+    int                        fpga_spu_tail_n   = 0;
     if (g_fpga_op_obs_on && fpga_op_graph_is_decode(cgraph)) {
         fpga_op_decode  = true;
         fpga_op_dump    = atomic_load_explicit(&g_fpga_op_decode_seen, memory_order_relaxed) == g_fpga_op_dump_graph;
@@ -3189,6 +3205,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
 #ifdef USE_FPGA
+        // TASK P1: same class in every thread (pure function of the graph and the env).
+        int fpga_spu_cls = 0;
+        if (g_fpga_spu_ops_on) {
+            fpga_spu_cls = fpga_spu_node_class(cgraph, node_n);
+        }
         if (fpga_op_obs) {
             // In-place allocation can give dst the memory of a src, and the next node can reuse this
             // node's memory, so every thread waits while thread 0 copies the inputs and the output.
@@ -3205,7 +3226,34 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 #endif
 
+#ifdef USE_FPGA
+        if (fpga_spu_cls != 0) {
+            if (g_fpga_spu_verify_on) {
+                // Debug: the SPU result goes to a scratch copy first (inputs may be overwritten in place),
+                // then the CPU computes the node(s) into dst; thread 0 compares after the next barrier.
+                if (state->ith == 0) {
+                    fpga_spu_ensure_init();
+                    fpga_spu_verify_begin(cgraph, node_n);
+                }
+                ggml_barrier(state->threadpool);
+                ggml_compute_forward(&params, node);
+                if (fpga_spu_cls == 2) {
+                    ggml_barrier(state->threadpool);
+                    ggml_compute_forward(&params, cgraph->nodes[node_n + 1]);
+                }
+            } else if (state->ith == 0) {
+                fpga_spu_ensure_init();
+                fpga_spu_run_node(cgraph, node_n);
+            }
+            if (fpga_spu_cls == 2) {
+                node_n++;  // the fused MUL is done; before the abort check so abort keeps its index
+            }
+        } else {
+            ggml_compute_forward(&params, node);
+        }
+#else
         ggml_compute_forward(&params, node);
+#endif
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -3216,6 +3264,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
 #ifdef USE_FPGA
+            if (fpga_spu_cls != 0 && g_fpga_spu_verify_on) {
+                // The next node may overwrite this dst in place: compare before anyone moves on.
+                if (state->ith == 0) {
+                    fpga_spu_verify_end(cgraph, node_n - (fpga_spu_cls == 2 ? 1 : 0));
+                }
+                ggml_barrier(state->threadpool);
+            }
             if (fpga_op_obs) {
                 if (state->ith == 0) {
                     fpga_op_after_node(node, fpga_op_profile, fpga_op_node_t0, fpga_op_node_dump);
@@ -3224,14 +3279,24 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     ggml_barrier(state->threadpool);
                 }
             }
-        } else if (fpga_op_obs) {
-            fpga_op_tail      = node;
-            fpga_op_tail_dump = fpga_op_node_dump;
+        } else {
+            fpga_spu_tail_cls = fpga_spu_cls;
+            fpga_spu_tail_n   = node_n - (fpga_spu_cls == 2 ? 1 : 0);
+            if (fpga_op_obs) {
+                fpga_op_tail      = node;
+                fpga_op_tail_dump = fpga_op_node_dump;
+            }
 #endif
         }
     }
 
     ggml_barrier(state->threadpool);
+
+#ifdef USE_FPGA
+    if (fpga_spu_tail_cls != 0 && g_fpga_spu_verify_on && state->ith == 0) {
+        fpga_spu_verify_end(cgraph, fpga_spu_tail_n);
+    }
+#endif
 
 #ifdef USE_FPGA
     if (fpga_op_decode && state->ith == 0) {
@@ -3879,6 +3944,8 @@ void ggml_cpu_init(void) {
     if (is_first_call) {
 #ifdef USE_FPGA
         fpga_op_obs_read_env();  // before any graph runs, so every compute thread sees the same values
+        g_fpga_spu_ops_on    = fpga_spu_ops_env_enabled() != 0;
+        g_fpga_spu_verify_on = fpga_spu_verify_env_enabled() != 0;
 #endif
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {

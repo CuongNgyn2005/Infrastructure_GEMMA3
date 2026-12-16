@@ -32,6 +32,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-impl.h"
 #include "quants.h"
 
 #include <dirent.h>
@@ -152,6 +153,8 @@ static constexpr uint32_t SPU_PARAM_BASE         = 0x00380000;
 static constexpr uint32_t SPU_PARAM_END          = 0x003C0000;
 static constexpr uint32_t SPU_SCRATCH_BASE       = 0x003C0000;
 static constexpr uint32_t SPU_SCRATCH_END        = 0x00400000;
+// TASK P1: the MY_IP map also covers the SPU v2 windows (INB/OUT/ROPE/MASK/GELU) up to 0x450000.
+static constexpr size_t   VPU_MAP_BYTES          = 0x00450000;
 // Pipeline source slots: disjoint from each other and from the fixed PL destination windows.
 static constexpr uint32_t P2_PIPELINE_WEIGHT_SLOT_BYTES = 512U * 1024U;
 static constexpr uint32_t P2_PIPELINE_SCALE_SLOT_BYTES  = 64U * 1024U;
@@ -1678,12 +1681,12 @@ static bool map_registers_dma_ddr(void) {
     g_dma = (volatile dma_ctrl *) g_dma_map_base;
     fpga_p2_init_breadcrumb("phase=mapping_zdma pass source=%s size=0x%zx", g_dma_map_source.c_str(), g_dma_map_size);
 
-    // Map only the 4 MiB register/local-memory window, not the whole advertised segment.
+    // Map only the register/local-memory window up to the SPU v2 windows, not the whole advertised segment.
     fpga_p2_init_breadcrumb(
         "phase=mapping_my_ip begin required_phys=0x%llx required_offset=0 required_size=0x%zx policy=uio_required",
-        (unsigned long long) REG_BASE_PHYS, (size_t) SPU_SCRATCH_END);
-    if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, SPU_SCRATCH_END, SPU_SCRATCH_END, "MY_IP/VPU",
-                        SPU_SCRATCH_END, &g_vpu_map_base, &g_vpu_map_size, nullptr, &g_vpu_map_source, nullptr)) {
+        (unsigned long long) REG_BASE_PHYS, (size_t) VPU_MAP_BYTES);
+    if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, VPU_MAP_BYTES, VPU_MAP_BYTES, "MY_IP/VPU",
+                        VPU_MAP_BYTES, &g_vpu_map_base, &g_vpu_map_size, nullptr, &g_vpu_map_source, nullptr)) {
         fpga_fatal("Required UIO MY_IP mapping failed; refusing initialization");
     }
     g_vpu = (volatile uint8_t *) g_vpu_map_base;
@@ -7354,6 +7357,759 @@ static void fpga_spu_mmio_bench(void) {
     }
 }
 
+// ===== TASK P1 SPU v2 begin =====
+// RMSNorm(+MUL), RoPE NEOX, Softmax and GEGLU on PL SPU v2 in fp32 (RTL contract TASK_exp1 §3).
+// Thread 0 runs every call under g_mutex, in RTL §3.5 order: stream gate, data writes, MODE/LEN/AUX,
+// CTRL=1, poll, OUT readback, CTRL=2. Every unsupported case is fatal; there is no CPU fallback.
+static constexpr uint32_t SPU_IN_BASE             = 0x00300000;
+static constexpr uint32_t SPU2_INB_BASE           = 0x00400000;
+static constexpr uint32_t SPU2_OUT_BASE           = 0x00410000;
+static constexpr uint32_t SPU2_ROPE_BASE          = 0x00420000;  // set s at +s * SPU2_ROPE_SET_BYTES
+static constexpr uint32_t SPU2_ROPE_SET_BYTES     = 0x00000400;
+static constexpr uint32_t SPU2_MASK_BASE          = 0x00421000;
+static constexpr uint32_t SPU2_GELU_BASE          = 0x00430000;
+static constexpr uint32_t REG_SPU_MODE            = 0x000000C0;
+static constexpr uint32_t REG_SPU_LEN             = 0x000000D0;
+static constexpr uint32_t REG_SPU_AUX0            = 0x000000E0;
+static constexpr uint32_t REG_SPU_AUX1            = 0x000000E4;
+static constexpr uint32_t REG_SPU_AUX2            = 0x000000E8;
+static constexpr uint32_t REG_SPU_AUX3            = 0x000000EC;
+static constexpr uint32_t SPU_CAP_FP32_SCALAR     = 0x00004000;
+static constexpr uint8_t  SPU2_MODE_RMSNORM_MUL   = 0x10;
+static constexpr uint8_t  SPU2_MODE_ROPE_NEOX     = 0x11;
+static constexpr uint8_t  SPU2_MODE_SOFTMAX       = 0x12;
+static constexpr uint8_t  SPU2_MODE_GEGLU         = 0x13;
+static constexpr int      SPU2_MODE_COUNT         = 4;
+static constexpr size_t   SPU2_MAX_ELEMS          = 16384;
+static constexpr int64_t  SPU2_ROPE_MAX_DIM       = 256;
+static constexpr int64_t  SPU2_SOFTMAX_MAX_N      = 4096;
+static constexpr size_t   SPU2_GELU_BYTES         = 65536U * sizeof(uint16_t);
+static constexpr uint32_t SPU2_CTRL_DONE          = 1U << 1;
+static constexpr uint32_t SPU2_CTRL_ERROR         = 1U << 2;
+static constexpr uint32_t SPU2_STREAM_P3_LOCK     = 1U << 5;  // SPU_STREAM_STATUS bit 5: P3 bank lock valid
+static constexpr long long SPU2_TIMEOUT_US        = 100000;
+static constexpr int      SPU2_VERIFY_LOG_MAX     = 5;
+static_assert(SPU2_ROPE_MAX_DIM * sizeof(float) == SPU2_ROPE_SET_BYTES, "ROPE set holds 128 {cos, sin} pairs");
+static_assert(SPU2_MAX_ELEMS * sizeof(float) == SPU2_OUT_BASE - SPU2_INB_BASE, "INB window size");
+static_assert(SPU2_MAX_ELEMS / 8U == 0x800U, "MASK window holds 16384 bits");
+static_assert(SPU2_GELU_BASE + SPU2_GELU_BYTES <= VPU_MAP_BYTES, "GELU window inside the VPU map");
+
+extern "C" ggml_fp16_t ggml_table_gelu_f16[1 << 16];  // vec.cpp, filled by ggml_cpu_init
+
+struct spu2_env_t {
+    int  ops;        // FPGA_SPU_OPS: unset or "1" = 1, "0" = 0
+    int  verify;     // FPGA_SPU_VERIFY=1, only with ops
+    int  rope_form;  // FPGA_SPU_ROPE_FORM 0/1/2, default 1
+    bool bad_ops;
+    bool bad_form;
+};
+
+static const spu2_env_t & spu2_env(void) {
+    static const spu2_env_t env = [] {
+        spu2_env_t   e{};
+        const char * ops = getenv("FPGA_SPU_OPS");
+        e.ops            = 1;
+        if (ops != nullptr && strcmp(ops, "0") == 0) {
+            e.ops = 0;
+        } else if (ops != nullptr && strcmp(ops, "1") != 0) {
+            e.bad_ops = true;
+        }
+        const char * verify = getenv("FPGA_SPU_VERIFY");
+        e.verify            = e.ops != 0 && verify != nullptr && strcmp(verify, "1") == 0 ? 1 : 0;
+        const char * form   = getenv("FPGA_SPU_ROPE_FORM");
+        e.rope_form         = 1;
+        if (form != nullptr) {
+            if (strcmp(form, "0") == 0 || strcmp(form, "1") == 0 || strcmp(form, "2") == 0) {
+                e.rope_form = form[0] - '0';
+            } else {
+                e.bad_form = true;
+            }
+        }
+        return e;
+    }();
+    return env;
+}
+
+extern "C" int fpga_spu_ops_env_enabled(void) {
+    return spu2_env().ops;
+}
+
+extern "C" int fpga_spu_verify_env_enabled(void) {
+    return spu2_env().verify;
+}
+
+struct spu2_mode_stats_t {
+    long long calls;
+    long long us;
+    long long in_bytes;
+    long long out_bytes;
+};
+
+struct spu2_rope_slot_t {
+    bool         valid;
+    int64_t      pos;
+    int32_t      params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
+    const void * freq_factors;
+    uint64_t     last_use;
+};
+
+struct spu2_verify_stats_t {
+    long long compared;
+    long long mismatches;
+};
+
+static bool                g_spu2_ready        = false;  // set by fpga_spu_ops_init when enabled and admitted
+static bool                g_spu2_gelu_loaded  = false;
+static spu2_mode_stats_t   g_spu2_stats[SPU2_MODE_COUNT];
+static long long           g_spu2_errors       = 0;
+static long long           g_spu2_decode_calls = 0;
+static long long           g_spu2_rope_writes  = 0;
+static spu2_rope_slot_t    g_spu2_rope_slots[2];
+static uint64_t            g_spu2_rope_tick    = 0;
+static spu2_verify_stats_t g_spu2_verify[SPU2_MODE_COUNT];
+static std::vector<uint8_t> g_spu2_verify_buf;
+alignas(64) static float   g_spu2_in[SPU2_MAX_ELEMS];
+alignas(64) static float   g_spu2_inb[SPU2_MAX_ELEMS];
+alignas(64) static float   g_spu2_out[SPU2_MAX_ELEMS];
+alignas(64) static uint8_t g_spu2_mask[SPU2_MAX_ELEMS / 8U];
+alignas(64) static float   g_spu2_rope[SPU2_ROPE_MAX_DIM];
+
+static const char * spu2_mode_name(uint8_t mode) {
+    switch (mode) {
+        case SPU2_MODE_RMSNORM_MUL: return "RMSNORM_MUL";
+        case SPU2_MODE_ROPE_NEOX:   return "ROPE_NEOX";
+        case SPU2_MODE_SOFTMAX:     return "SOFTMAX";
+        case SPU2_MODE_GEGLU:       return "GEGLU";
+        default:                    return "UNKNOWN";
+    }
+}
+
+static const char * spu2_error_name(uint32_t code) {
+    switch (code) {
+        case 1:  return "BAD_MODE";
+        case 2:  return "BAD_LENGTH";
+        case 3:  return "RANGE";
+        case 5:  return "STREAM_BUSY";
+        default: return "UNKNOWN";
+    }
+}
+
+// In fpga_init after the identity reads. Enabled and no FP32_SCALAR cap: fatal.
+static void fpga_spu_ops_init(uint32_t spu_caps) {
+    const spu2_env_t & env = spu2_env();
+    if (env.bad_ops) {
+        fpga_fatal("FPGA_SPU_OPS must be 0 or 1");
+    }
+    if (env.bad_form) {
+        fpga_fatal("FPGA_SPU_ROPE_FORM must be 0, 1 or 2");
+    }
+    fpga_log_line(true, "SPU_OPS_INIT", true, "enabled=%d rope_form=%d verify=%d spu_caps=0x%08x vpu_mapped=0x%zx",
+                  env.ops, env.rope_form, env.verify, spu_caps, g_vpu_map_size);
+    if (env.ops == 0) {
+        return;
+    }
+    if ((spu_caps & SPU_CAP_FP32_SCALAR) == 0U) {
+        fpga_fatal("SPU v2 fp32 modes missing: bitstream too old, or set FPGA_SPU_OPS=0");
+    }
+    if (g_vpu_map_size < VPU_MAP_BYTES) {
+        fpga_fatal("SPU v2 needs the VPU map to cover 0x%zx bytes, mapped=0x%zx", VPU_MAP_BYTES, g_vpu_map_size);
+    }
+    g_spu2_ready = true;
+}
+
+// RTL §3.5 step 1 and the RTL start gate: QUIESCENT (bit 4) = 1 and P3 bank lock valid (bit 5) = 0.
+static void spu2_wait_quiescent(uint8_t mode) {
+    const long long t0 = monotonic_now_us();
+    for (;;) {
+        const uint32_t status = vpu_rd32(REG_SPU_STREAM_STATUS);
+        if ((status & SPU_STREAM_STATUS_QUIESCENT) != 0U && (status & SPU2_STREAM_P3_LOCK) == 0U) {
+            return;
+        }
+        if (monotonic_now_us() - t0 > SPU2_TIMEOUT_US) {
+            fpga_fatal("SPU v2 mode=%s: stream gate not open after %lld us, SPU_STREAM_STATUS=0x%08x "
+                       "(need bit4=1 bit5=0)", spu2_mode_name(mode), SPU2_TIMEOUT_US, status);
+        }
+    }
+}
+
+// OUT readback (128-bit MMIO in P1). One function so ZDMA can replace it later.
+static void spu2_read_out(float * dst, size_t n) {
+    const volatile uint8_t * src   = g_vpu + SPU2_OUT_BASE;
+    uint8_t *                d     = reinterpret_cast<uint8_t *>(dst);
+    const size_t             bytes = n * sizeof(float);
+    size_t                   i     = 0;
+#if defined(__aarch64__)
+    for (; bytes - i >= 32U; i += 32U) {
+        __asm__ __volatile__("ldp q16, q17, [%1]\n\tstp q16, q17, [%0]"
+                             : : "r"(d + i), "r"(src + i) : "v16", "v17", "memory");
+    }
+#endif
+    for (; bytes - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+        const uint64_t word = *reinterpret_cast<const volatile uint64_t *>(src + i);
+        memcpy(d + i, &word, sizeof(word));
+    }
+    for (; i < bytes; i += sizeof(uint32_t)) {
+        const uint32_t word = *reinterpret_cast<const volatile uint32_t *>(src + i);
+        memcpy(d + i, &word, sizeof(word));
+    }
+}
+
+// RTL §3.5 steps 3-7: MODE/LEN/AUX, CTRL=1, poll done/error, OUT readback into g_spu2_out, CTRL=2.
+// Error 5 STREAM_BUSY is a contract bug: always fatal, never retried.
+static void spu2_run(uint8_t mode, uint32_t len, uint32_t aux0, uint32_t aux1, uint32_t aux2, uint32_t aux3,
+                     size_t out_n) {
+    vpu_wr32(REG_SPU_MODE, mode);
+    vpu_wr32(REG_SPU_LEN, len);
+    vpu_wr32(REG_SPU_AUX0, aux0);
+    vpu_wr32(REG_SPU_AUX1, aux1);
+    vpu_wr32(REG_SPU_AUX2, aux2);
+    vpu_wr32(REG_SPU_AUX3, aux3);
+    mmio_fence();
+    vpu_wr32(REG_SPU_CTRL, CTRL_START);
+    const long long t0     = monotonic_now_us();
+    uint32_t        status = 0;
+    for (;;) {
+        status = vpu_rd32(REG_SPU_CTRL);
+        if ((status & (SPU2_CTRL_DONE | SPU2_CTRL_ERROR)) != 0U) {
+            break;
+        }
+        if (monotonic_now_us() - t0 > SPU2_TIMEOUT_US) {
+            ++g_spu2_errors;
+            fpga_fatal("SPU v2 timeout mode=%s len=%u aux0=0x%08x aux1=0x%08x aux2=0x%08x aux3=0x%08x ctrl=0x%08x",
+                       spu2_mode_name(mode), len, aux0, aux1, aux2, aux3, status);
+        }
+    }
+    if ((status & SPU2_CTRL_ERROR) != 0U) {
+        ++g_spu2_errors;
+        const uint32_t code = (status >> 8) & 0xFFU;
+        fpga_fatal("SPU v2 error code=%u (%s) mode=%s len=%u aux0=0x%08x aux1=0x%08x aux2=0x%08x aux3=0x%08x "
+                   "ctrl=0x%08x", code, spu2_error_name(code), spu2_mode_name(mode), len, aux0, aux1, aux2, aux3,
+                   status);
+    }
+    mmio_fence();
+    spu2_read_out(g_spu2_out, out_n);
+    vpu_wr32(REG_SPU_CTRL, CTRL_CLEAR_DONE);
+}
+
+struct spu2_call_t {
+    uint8_t       mode;
+    uint32_t      len;
+    uint32_t      aux0, aux1, aux2, aux3;
+    size_t        in_n;       // g_spu2_in -> SPU_IN
+    size_t        inb_n;      // g_spu2_inb -> INB, 0 = none
+    bool          mask;       // g_spu2_mask -> MASK (n bits)
+    int           rope_set;   // g_spu2_rope -> ROPE set, -1 = none
+    size_t        out_n;      // OUT -> g_spu2_out
+};
+
+static void spu2_call(const spu2_call_t & c, bool decode) {
+    const long long t0 = monotonic_now_us();
+    spu2_wait_quiescent(c.mode);
+    long long in_bytes = 0;
+    fpga_p2_residency_store(g_vpu + SPU_IN_BASE, reinterpret_cast<const uint8_t *>(g_spu2_in), c.in_n * sizeof(float));
+    in_bytes += (long long) (c.in_n * sizeof(float));
+    if (c.inb_n > 0) {
+        fpga_p2_residency_store(g_vpu + SPU2_INB_BASE, reinterpret_cast<const uint8_t *>(g_spu2_inb),
+                                c.inb_n * sizeof(float));
+        in_bytes += (long long) (c.inb_n * sizeof(float));
+    }
+    if (c.mask) {
+        const size_t mask_bytes = ((size_t) c.len + 7U) / 8U;
+        fpga_p2_residency_store(g_vpu + SPU2_MASK_BASE, g_spu2_mask, mask_bytes);
+        in_bytes += (long long) mask_bytes;
+    }
+    if (c.rope_set >= 0) {
+        fpga_p2_residency_store(g_vpu + SPU2_ROPE_BASE + (uint32_t) c.rope_set * SPU2_ROPE_SET_BYTES,
+                                reinterpret_cast<const uint8_t *>(g_spu2_rope), (size_t) c.len * sizeof(float));
+        in_bytes += (long long) ((size_t) c.len * sizeof(float));
+        ++g_spu2_rope_writes;
+    }
+    spu2_run(c.mode, c.len, c.aux0, c.aux1, c.aux2, c.aux3, c.out_n);
+    spu2_mode_stats_t & st = g_spu2_stats[c.mode - SPU2_MODE_RMSNORM_MUL];
+    st.calls++;
+    st.us += monotonic_now_us() - t0;
+    st.in_bytes += in_bytes;
+    st.out_bytes += (long long) (c.out_n * sizeof(float));
+    if (decode) {
+        ++g_spu2_decode_calls;
+    }
+}
+
+static inline uint32_t spu2_f32_bits(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static void spu2_require_f32_rows(const ggml_tensor * t, const char * op, const char * role) {
+    if (t == nullptr || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+        fpga_fatal("SPU v2 %s: %s must be F32 with contiguous rows (type=%s)", op, role,
+                   t != nullptr ? ggml_type_name(t->type) : "null");
+    }
+}
+
+// Row (i1, i2, i3) of t: rows are gathered and scattered with nb1/nb2/nb3.
+static inline size_t spu2_row_off(const ggml_tensor * t, int64_t r) {
+    const int64_t i1 = r % t->ne[1];
+    const int64_t i2 = (r / t->ne[1]) % t->ne[2];
+    const int64_t i3 = r / (t->ne[1] * t->ne[2]);
+    return (size_t) (i1 * (int64_t) t->nb[1] + i2 * (int64_t) t->nb[2] + i3 * (int64_t) t->nb[3]);
+}
+
+static bool spu2_rms_fusable(const ggml_cgraph * g, int node_n) {
+    if (node_n + 1 >= g->n_nodes || g->use_counts == nullptr || g->visited_hash_set.size == 0) {
+        return false;
+    }
+    const ggml_tensor * rms = g->nodes[node_n];
+    const ggml_tensor * mul = g->nodes[node_n + 1];
+    if (mul->op != GGML_OP_MUL || mul->src[0] != rms || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * w = mul->src[1];
+    if (w == nullptr || w == rms || w->type != GGML_TYPE_F32 || w->ne[0] != rms->ne[0] ||
+        ggml_nelements(w) != w->ne[0] || w->nb[0] != sizeof(float) || !ggml_are_same_shape(mul, rms)) {
+        return false;
+    }
+    // The rms result has exactly one user (this MUL), is not a view and is not a graph output.
+    return ggml_node_has_n_uses(g, node_n, 1);
+}
+
+extern "C" int fpga_spu_node_class(const struct ggml_cgraph * g, int node_n) {
+    if (spu2_env().ops == 0) {
+        return 0;
+    }
+    const ggml_tensor * node = g->nodes[node_n];
+    switch (node->op) {
+        case GGML_OP_RMS_NORM:
+            return spu2_rms_fusable(g, node_n) ? 2 : 1;
+        case GGML_OP_ROPE:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_GLU:             // non-GEGLU GLU is fatal in fpga_spu_run_node
+        case GGML_OP_FLASH_ATTN_EXT:  // fatal: softmax would run on the CPU
+            return 1;
+        case GGML_OP_UNARY: {
+            const ggml_unary_op u = ggml_get_unary_op(node);
+            return u == GGML_UNARY_OP_GELU || u == GGML_UNARY_OP_GELU_ERF || u == GGML_UNARY_OP_GELU_QUICK ? 1 : 0;
+        }
+        default:
+            return 0;
+    }
+}
+
+// Same rule as the TASK P0 profile: decode when the first RMS_NORM has one row.
+static bool spu2_graph_is_decode(const ggml_cgraph * g) {
+    for (int i = 0; i < g->n_nodes; ++i) {
+        if (g->nodes[i]->op == GGML_OP_RMS_NORM) {
+            return g->nodes[i]->src[0]->ne[1] == 1;
+        }
+    }
+    return false;
+}
+
+// RMS_NORM, fused with the next MUL(rms, w) when fused. out_base: base address the out tensor's rows go to.
+static void spu2_rms_norm(const ggml_tensor * rms, const ggml_tensor * mul, uint8_t * out_base, bool decode) {
+    const ggml_tensor * src = rms->src[0];
+    const ggml_tensor * out = mul != nullptr ? mul : rms;
+    spu2_require_f32_rows(src, "RMS_NORM", "src0");
+    spu2_require_f32_rows(rms, "RMS_NORM", "dst");
+    spu2_require_f32_rows(out, "RMS_NORM", "out");
+    const int64_t n = src->ne[0];
+    if (n <= 0 || n % 4 != 0 || (size_t) n > SPU2_MAX_ELEMS) {
+        fpga_fatal("SPU v2 RMS_NORM: n=%lld must be a multiple of 4 and <= %zu", (long long) n, SPU2_MAX_ELEMS);
+    }
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    if (mul != nullptr) {
+        memcpy(g_spu2_inb, mul->src[1]->data, (size_t) n * sizeof(float));
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            g_spu2_inb[i] = 1.0f;
+        }
+    }
+    const int64_t rows     = ggml_nrows(src);
+    const int64_t per_call = (int64_t) SPU2_MAX_ELEMS / n;
+    const uint8_t * src_base = static_cast<const uint8_t *>(src->data);
+    for (int64_t r0 = 0; r0 < rows; r0 += per_call) {
+        const int64_t nr = std::min(per_call, rows - r0);
+        for (int64_t r = 0; r < nr; ++r) {
+            memcpy(g_spu2_in + r * n, src_base + spu2_row_off(src, r0 + r), (size_t) n * sizeof(float));
+        }
+        spu2_call_t c{};
+        c.mode     = SPU2_MODE_RMSNORM_MUL;
+        c.len      = (uint32_t) n;
+        c.aux0     = spu2_f32_bits(eps);
+        c.aux1     = (uint32_t) nr;
+        c.in_n     = (size_t) (nr * n);
+        c.inb_n    = (size_t) n;
+        c.rope_set = -1;
+        c.out_n    = (size_t) (nr * n);
+        spu2_call(c, decode);
+        for (int64_t r = 0; r < nr; ++r) {
+            memcpy(out_base + spu2_row_off(out, r0 + r), g_spu2_out + r * n, (size_t) n * sizeof(float));
+        }
+    }
+}
+
+// Two ROPE table sets. Key: pos, all op_params words and the freq_factors (src2) pointer.
+// A hit reuses the set; a miss overwrites the least recently used set. Returns the set; *write = table needed.
+static int spu2_rope_slot(const ggml_tensor * node, int64_t pos, bool * write) {
+    const void * ff = node->src[2] != nullptr ? node->src[2]->data : nullptr;
+    ++g_spu2_rope_tick;
+    for (int s = 0; s < 2; ++s) {
+        spu2_rope_slot_t & slot = g_spu2_rope_slots[s];
+        if (slot.valid && slot.pos == pos && slot.freq_factors == ff &&
+            memcmp(slot.params, node->op_params, sizeof(slot.params)) == 0) {
+            slot.last_use = g_spu2_rope_tick;
+            *write        = false;
+            return s;
+        }
+    }
+    const int s = !g_spu2_rope_slots[0].valid ? 0 :
+                  !g_spu2_rope_slots[1].valid ? 1 :
+                  (g_spu2_rope_slots[0].last_use <= g_spu2_rope_slots[1].last_use ? 0 : 1);
+    spu2_rope_slot_t & slot = g_spu2_rope_slots[s];
+    // The table is written by the next call; a failed call is fatal, so the key stays true.
+    slot.valid        = true;
+    slot.pos          = pos;
+    slot.freq_factors = ff;
+    memcpy(slot.params, node->op_params, sizeof(slot.params));
+    slot.last_use = g_spu2_rope_tick;
+    *write        = true;
+    return s;
+}
+
+static void spu2_rope(const ggml_tensor * node, uint8_t * out_base, bool decode) {
+    const ggml_tensor * src  = node->src[0];
+    const ggml_tensor * posv = node->src[1];
+    spu2_require_f32_rows(src, "ROPE", "src0");
+    spu2_require_f32_rows(node, "ROPE", "dst");
+    const int32_t n_dims = ((const int32_t *) node->op_params)[1];
+    const int32_t mode   = ((const int32_t *) node->op_params)[2];
+    const int64_t n      = node->ne[0];
+    if ((mode & GGML_ROPE_TYPE_NEOX) == 0 || (mode & GGML_ROPE_TYPE_MROPE) != 0 || mode == GGML_ROPE_TYPE_VISION) {
+        fpga_fatal("SPU v2 ROPE: only NEOX is supported (mode=%d)", mode);
+    }
+    if (n_dims != n || n > SPU2_ROPE_MAX_DIM || n % 8 != 0) {
+        fpga_fatal("SPU v2 ROPE: needs n_dims == ne0 <= %lld and ne0 %% 8 == 0 (n_dims=%d ne0=%lld)",
+                   (long long) SPU2_ROPE_MAX_DIM, n_dims, (long long) n);
+    }
+    if (posv == nullptr || posv->type != GGML_TYPE_I32 || posv->ne[0] < src->ne[2]) {
+        fpga_fatal("SPU v2 ROPE: positions must be I32 with ne0 >= ne2");
+    }
+    if (node->src[2] != nullptr && (node->src[2]->type != GGML_TYPE_F32 || node->src[2]->ne[0] < n_dims / 2)) {
+        fpga_fatal("SPU v2 ROPE: freq_factors must be F32 with ne0 >= n_dims/2");
+    }
+    const int32_t * pos      = static_cast<const int32_t *>(posv->data);
+    const int64_t   heads    = src->ne[1];
+    const int64_t   per_call = (int64_t) SPU2_MAX_ELEMS / n;
+    const uint8_t * src_base = static_cast<const uint8_t *>(src->data);
+    const uint32_t  form     = (uint32_t) spu2_env().rope_form;
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            bool      write = false;
+            const int set   = spu2_rope_slot(node, pos[i2], &write);
+            if (write) {
+                ggml_cpu_rope_cache_for_node(node, pos[i2], g_spu2_rope);
+            }
+            for (int64_t h0 = 0; h0 < heads; h0 += per_call) {
+                const int64_t nh = std::min(per_call, heads - h0);
+                for (int64_t h = 0; h < nh; ++h) {
+                    memcpy(g_spu2_in + h * n,
+                           src_base + (h0 + h) * src->nb[1] + i2 * src->nb[2] + i3 * src->nb[3],
+                           (size_t) n * sizeof(float));
+                }
+                spu2_call_t c{};
+                c.mode     = SPU2_MODE_ROPE_NEOX;
+                c.len      = (uint32_t) n;
+                c.aux0     = (uint32_t) set;
+                c.aux1     = (uint32_t) nh | (form << 16);
+                c.in_n     = (size_t) (nh * n);
+                c.rope_set = write ? set : -1;
+                c.out_n    = (size_t) (nh * n);
+                spu2_call(c, decode);
+                write = false;
+                for (int64_t h = 0; h < nh; ++h) {
+                    memcpy(out_base + (h0 + h) * node->nb[1] + i2 * node->nb[2] + i3 * node->nb[3],
+                           g_spu2_out + h * n, (size_t) n * sizeof(float));
+                }
+            }
+        }
+    }
+}
+
+static void spu2_soft_max(const ggml_tensor * node, uint8_t * out_base, bool decode) {
+    const ggml_tensor * src  = node->src[0];
+    const ggml_tensor * mask = node->src[1];
+    spu2_require_f32_rows(src, "SOFT_MAX", "src0");
+    spu2_require_f32_rows(node, "SOFT_MAX", "dst");
+    float scale;
+    float max_bias;
+    memcpy(&scale, (const float *) node->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) node->op_params + 1, sizeof(float));
+    if (max_bias != 0.0f) {
+        fpga_fatal("SPU v2 SOFT_MAX: max_bias=%g (ALiBi) is not supported", (double) max_bias);
+    }
+    if (node->src[2] != nullptr) {
+        fpga_fatal("SPU v2 SOFT_MAX: attention sinks (src2) are not supported");
+    }
+    const int64_t n = src->ne[0];
+    if (n <= 0 || n % 4 != 0 || n > SPU2_SOFTMAX_MAX_N) {
+        fpga_fatal("SPU v2 SOFT_MAX: n_kv=%lld must be a multiple of 4 and <= %lld", (long long) n,
+                   (long long) SPU2_SOFTMAX_MAX_N);
+    }
+    if (mask != nullptr) {
+        if (mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16) {
+            fpga_fatal("SPU v2 SOFT_MAX: mask type %s is not F32/F16", ggml_type_name(mask->type));
+        }
+        if (mask->ne[0] < n || mask->ne[1] < src->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            mask->nb[0] != ggml_type_size(mask->type)) {
+            fpga_fatal("SPU v2 SOFT_MAX: mask shape %lldx%lldx%lldx%lld not supported (one mask row per token)",
+                       (long long) mask->ne[0], (long long) mask->ne[1], (long long) mask->ne[2],
+                       (long long) mask->ne[3]);
+        }
+    }
+    const int64_t   heads    = src->ne[2];
+    const int64_t   per_call = (int64_t) SPU2_MAX_ELEMS / n;
+    const uint8_t * src_base = static_cast<const uint8_t *>(src->data);
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i1 = 0; i1 < src->ne[1]; ++i1) {
+            if (mask != nullptr) {
+                memset(g_spu2_mask, 0, sizeof(g_spu2_mask));
+                const uint8_t * row = static_cast<const uint8_t *>(mask->data) + i1 * mask->nb[1];
+                for (int64_t j = 0; j < n; ++j) {
+                    bool keep;
+                    if (mask->type == GGML_TYPE_F32) {
+                        uint32_t bits;
+                        memcpy(&bits, row + j * sizeof(float), sizeof(bits));
+                        if (bits != 0x00000000U && bits != 0xFF800000U) {
+                            fpga_fatal("SPU v2 SOFT_MAX: mask value not 0/-inf (row=%lld col=%lld bits=0x%08x)",
+                                       (long long) i1, (long long) j, bits);
+                        }
+                        keep = bits == 0U;
+                    } else {
+                        uint16_t bits;
+                        memcpy(&bits, row + j * sizeof(uint16_t), sizeof(bits));
+                        if (bits != 0x0000U && bits != 0xFC00U) {
+                            fpga_fatal("SPU v2 SOFT_MAX: mask value not 0/-inf (row=%lld col=%lld f16=0x%04x)",
+                                       (long long) i1, (long long) j, bits);
+                        }
+                        keep = bits == 0U;
+                    }
+                    if (keep) {
+                        g_spu2_mask[j >> 3] |= (uint8_t) (1U << (j & 7));
+                    }
+                }
+            }
+            bool mask_pending = mask != nullptr;
+            for (int64_t h0 = 0; h0 < heads; h0 += per_call) {
+                const int64_t nh = std::min(per_call, heads - h0);
+                for (int64_t h = 0; h < nh; ++h) {
+                    memcpy(g_spu2_in + h * n, src_base + i1 * src->nb[1] + (h0 + h) * src->nb[2] + i3 * src->nb[3],
+                           (size_t) n * sizeof(float));
+                }
+                spu2_call_t c{};
+                c.mode     = SPU2_MODE_SOFTMAX;
+                c.len      = (uint32_t) n;
+                c.aux0     = spu2_f32_bits(scale);
+                c.aux1     = (uint32_t) nh;
+                c.aux2     = mask != nullptr ? 1U : 0U;
+                c.in_n     = (size_t) (nh * n);
+                c.mask     = mask_pending;
+                c.rope_set = -1;
+                c.out_n    = (size_t) (nh * n);
+                spu2_call(c, decode);
+                mask_pending = false;
+                for (int64_t h = 0; h < nh; ++h) {
+                    memcpy(out_base + i1 * node->nb[1] + (h0 + h) * node->nb[2] + i3 * node->nb[3],
+                           g_spu2_out + h * n, (size_t) n * sizeof(float));
+                }
+            }
+        }
+    }
+}
+
+// GELU table: written once, at the first GEGLU call, and read back once.
+static void spu2_gelu_table_load(void) {
+    const long long t0 = monotonic_now_us();
+    spu2_wait_quiescent(SPU2_MODE_GEGLU);
+    const uint8_t * table = reinterpret_cast<const uint8_t *>(ggml_table_gelu_f16);
+    fpga_p2_residency_store(g_vpu + SPU2_GELU_BASE, table, SPU2_GELU_BYTES);
+    mmio_fence();
+    uint8_t      actual = 0;
+    const size_t at     = fpga_p2_residency_mismatch(g_vpu + SPU2_GELU_BASE, table, SPU2_GELU_BYTES, &actual);
+    if (at != SPU2_GELU_BYTES) {
+        fpga_fatal("SPU v2 GELU table readback mismatch at byte %zu: expected 0x%02x got 0x%02x", at, table[at],
+                   actual);
+    }
+    g_spu2_gelu_loaded = true;
+    fpga_log_line(true, "SPU_GELU_TABLE", true, "bytes=%zu us=%lld readback=ok", SPU2_GELU_BYTES,
+                  monotonic_now_us() - t0);
+}
+
+static void spu2_geglu(const ggml_tensor * node, uint8_t * out_base, bool decode) {
+    const ggml_tensor * a = node->src[0];
+    const ggml_tensor * b = node->src[1];
+    if (ggml_get_glu_op(node) != GGML_GLU_OP_GEGLU) {
+        fpga_fatal("SPU v2: GLU op %s must not run on the CPU and is not supported by SPU v2",
+                   ggml_glu_op_name(ggml_get_glu_op(node)));
+    }
+    if (b == nullptr || ggml_get_op_params_i32(node, 1) != 0) {
+        fpga_fatal("SPU v2 GEGLU: needs split gate/up inputs and swapped == 0");
+    }
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(node) ||
+        ggml_nelements(a) != ggml_nelements(node) || ggml_nelements(b) != ggml_nelements(node)) {
+        fpga_fatal("SPU v2 GEGLU: gate, up and dst must be F32, contiguous and the same size");
+    }
+    const int64_t total = ggml_nelements(node);
+    if (total % 4 != 0) {
+        fpga_fatal("SPU v2 GEGLU: %lld elements is not a multiple of 4", (long long) total);
+    }
+    if (!g_spu2_gelu_loaded) {
+        spu2_gelu_table_load();
+    }
+    const float * pa = static_cast<const float *>(a->data);
+    const float * pb = static_cast<const float *>(b->data);
+    float *       po = reinterpret_cast<float *>(out_base);
+    for (int64_t e0 = 0; e0 < total; e0 += (int64_t) SPU2_MAX_ELEMS) {
+        const int64_t ne = std::min((int64_t) SPU2_MAX_ELEMS, total - e0);
+        memcpy(g_spu2_in, pa + e0, (size_t) ne * sizeof(float));
+        memcpy(g_spu2_inb, pb + e0, (size_t) ne * sizeof(float));
+        spu2_call_t c{};
+        c.mode     = SPU2_MODE_GEGLU;
+        c.len      = (uint32_t) ne;
+        c.in_n     = (size_t) ne;
+        c.inb_n    = (size_t) ne;
+        c.rope_set = -1;
+        c.out_n    = (size_t) ne;
+        spu2_call(c, decode);
+        memcpy(po + e0, g_spu2_out, (size_t) ne * sizeof(float));
+    }
+}
+
+// The tensor the SPU result lands in: the MUL for a fused RMS_NORM, else the node.
+static const ggml_tensor * spu2_out_tensor(const ggml_cgraph * g, int node_n, int cls) {
+    return cls == 2 ? g->nodes[node_n + 1] : g->nodes[node_n];
+}
+
+// out_base: dst data (normal run) or the verify scratch copy (same byte layout as the out tensor).
+static void spu2_dispatch(const ggml_cgraph * g, int node_n, int cls, uint8_t * out_base) {
+    if (!g_spu2_ready) {
+        fpga_fatal("SPU v2 op %s requested (FPGA_SPU_OPS=1) but SPU v2 is not initialized",
+                   ggml_op_name(g->nodes[node_n]->op));
+    }
+    const ggml_tensor * node   = g->nodes[node_n];
+    const bool          decode = spu2_graph_is_decode(g);
+    pthread_mutex_lock(&g_mutex);
+    switch (node->op) {
+        case GGML_OP_RMS_NORM:
+            spu2_rms_norm(node, cls == 2 ? g->nodes[node_n + 1] : nullptr, out_base, decode);
+            break;
+        case GGML_OP_ROPE:
+            spu2_rope(node, out_base, decode);
+            break;
+        case GGML_OP_SOFT_MAX:
+            spu2_soft_max(node, out_base, decode);
+            break;
+        case GGML_OP_GLU:
+            spu2_geglu(node, out_base, decode);
+            break;
+        case GGML_OP_FLASH_ATTN_EXT:
+            fpga_fatal("SPU v2: FLASH_ATTN_EXT would run softmax on the CPU; run with -fa off or set FPGA_SPU_OPS=0");
+            break;
+        case GGML_OP_UNARY:
+            fpga_fatal("SPU v2: UNARY %s must not run on the CPU and is not supported by SPU v2",
+                       ggml_unary_op_name(ggml_get_unary_op(node)));
+            break;
+        default:
+            fpga_fatal("SPU v2: op %s has no SPU mapping", ggml_op_name(node->op));
+            break;
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+extern "C" void fpga_spu_run_node(const struct ggml_cgraph * g, int node_n) {
+    const int cls = fpga_spu_node_class(g, node_n);
+    spu2_dispatch(g, node_n, cls, static_cast<uint8_t *>(spu2_out_tensor(g, node_n, cls)->data));
+}
+
+static int spu2_verify_index(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_RMS_NORM: return 0;
+        case GGML_OP_ROPE:     return 1;
+        case GGML_OP_SOFT_MAX: return 2;
+        default:               return 3;
+    }
+}
+
+extern "C" void fpga_spu_verify_begin(const struct ggml_cgraph * g, int node_n) {
+    const int           cls = fpga_spu_node_class(g, node_n);
+    const ggml_tensor * out = spu2_out_tensor(g, node_n, cls);
+    g_spu2_verify_buf.assign(ggml_nbytes(out), 0);
+    spu2_dispatch(g, node_n, cls, g_spu2_verify_buf.data());
+}
+
+// After every thread computed the node(s) on the CPU: compare dst with the SPU copy, bit by bit.
+// Two NaNs match (NaN payload is not part of the contract). The output keeps the CPU result.
+extern "C" void fpga_spu_verify_end(const struct ggml_cgraph * g, int node_n) {
+    const int             cls  = fpga_spu_node_class(g, node_n);
+    const ggml_tensor *   out  = spu2_out_tensor(g, node_n, cls);
+    const int             vi   = spu2_verify_index(g->nodes[node_n]);
+    spu2_verify_stats_t & st   = g_spu2_verify[vi];
+    const uint8_t *       cpu  = static_cast<const uint8_t *>(out->data);
+    const uint8_t *       spu  = g_spu2_verify_buf.data();
+    const int64_t         rows = ggml_nrows(out);
+    for (int64_t r = 0; r < rows; ++r) {
+        const size_t off = spu2_row_off(out, r);
+        for (int64_t i = 0; i < out->ne[0]; ++i) {
+            uint32_t cb;
+            uint32_t sb;
+            memcpy(&cb, cpu + off + (size_t) i * sizeof(float), sizeof(cb));
+            memcpy(&sb, spu + off + (size_t) i * sizeof(float), sizeof(sb));
+            ++st.compared;
+            const bool both_nan = (cb & 0x7FFFFFFFU) > 0x7F800000U && (sb & 0x7FFFFFFFU) > 0x7F800000U;
+            if (cb != sb && !both_nan) {
+                if (st.mismatches < SPU2_VERIFY_LOG_MAX) {
+                    fpga_log_line(true, "SPU_VERIFY", true, "op=%s node=%s index=%lld cpu_bits=0x%08x spu_bits=0x%08x",
+                                  spu2_mode_name((uint8_t) (SPU2_MODE_RMSNORM_MUL + vi)), out->name,
+                                  (long long) (r * out->ne[0] + i), cb, sb);
+                }
+                ++st.mismatches;
+            }
+        }
+    }
+}
+
+// fpga_cleanup: per-mode cost, totals and verify results.
+static void fpga_spu_ops_log(long long decode_tokens) {
+    if (!g_spu2_ready) {
+        return;
+    }
+    long long total = 0;
+    for (int m = 0; m < SPU2_MODE_COUNT; ++m) {
+        const spu2_mode_stats_t & st = g_spu2_stats[m];
+        total += st.calls;
+        char extra[48] = "";
+        if (m + SPU2_MODE_RMSNORM_MUL == SPU2_MODE_ROPE_NEOX) {
+            snprintf(extra, sizeof(extra), " table_writes=%lld", g_spu2_rope_writes);
+        }
+        fpga_log_line(true, "SPU_OPS", true, "mode=%s calls=%lld us=%lld us_per_call=%.2f in_bytes=%lld out_bytes=%lld%s",
+                      spu2_mode_name((uint8_t) (SPU2_MODE_RMSNORM_MUL + m)), st.calls, st.us,
+                      st.calls > 0 ? (double) st.us / (double) st.calls : 0.0, st.in_bytes, st.out_bytes, extra);
+    }
+    fpga_log_line(true, "SPU_OPS", true, "total_calls=%lld decode_calls=%lld calls_per_decode_token=%.1f errors=%lld",
+                  total, g_spu2_decode_calls,
+                  decode_tokens > 0 ? (double) g_spu2_decode_calls / (double) decode_tokens : 0.0, g_spu2_errors);
+    if (spu2_env().verify != 0) {
+        for (int m = 0; m < SPU2_MODE_COUNT; ++m) {
+            fpga_log_line(true, "SPU_VERIFY", true, "op=%s compared=%lld mismatches=%lld",
+                          spu2_mode_name((uint8_t) (SPU2_MODE_RMSNORM_MUL + m)), g_spu2_verify[m].compared,
+                          g_spu2_verify[m].mismatches);
+        }
+    }
+}
+// ===== TASK P1 SPU v2 end =====
+
 int fpga_init(void) {
     pthread_mutex_lock(&g_mutex);
     const bool dma_mapped = dma_is_mapped();
@@ -7547,6 +8303,7 @@ int fpga_init(void) {
         limits, caps, spu_caps, g_stream_protocol_version, g_bitstream_id, g_p2_stream_abi_signature,
         g_spu_stream_status);
     fpga_env_info_log();
+    fpga_spu_ops_init(spu_caps);
     const int limit_rows  = (int) (limits & 0xFFFFU);
     const int limit_beats = (int) ((limits >> 16) & 0xFFFFU);
     if (limit_rows > 0 && limit_rows <= VPU_DEFAULT_ROWS) {
@@ -7947,6 +8704,7 @@ void fpga_cleanup(void) {
                           (long long) graphs, graphs > 0 ? (double) total_ns / 1000.0 / (double) graphs : 0.0);
         }
     }
+    fpga_spu_ops_log(g_fpga_perf_decode.decode_tokens);
     long long helper_spin_takes = 0, helper_sleep_takes = 0;
     for (int i = 0; i < 3; ++i) {
         helper_spin_takes  += g_p2_pack_workers[i].spin_takes.load(std::memory_order_relaxed);
