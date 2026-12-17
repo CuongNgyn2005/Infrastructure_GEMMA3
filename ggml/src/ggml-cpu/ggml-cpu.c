@@ -1262,8 +1262,10 @@ void ggml_compute_forward_mul_mat(
         // Route before the llamafile path below, which may return early.
         if (ith == 0) {
             const int layer_id   = extract_layer_id_from_name(src0->name);
+            // With -fa off, KQ and KQV are plain MUL_MATs on the F16 KV cache: CPU attention, same as FLASH_ATTN_EXT.
+            const int is_kv_attn = strncmp(src0->name, "cache_k", 7) == 0 || strncmp(src0->name, "cache_v", 7) == 0;
             const int fpga_route = fpga_try_matmul_extended(src0, src1, dst, 0, layer_id, get_current_seq_pos(),
-                                                            /*is_attention=*/0);
+                                                            is_kv_attn);
             atomic_store_explicit(&g_fpga_mul_mat_route, fpga_route, memory_order_release);
         }
         ggml_barrier(params->threadpool);
