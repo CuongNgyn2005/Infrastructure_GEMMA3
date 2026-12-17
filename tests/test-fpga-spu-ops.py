@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""TASK P1 SPU v2 ops: drives real ggml graphs through the built libggml-cpu.so (its ggml-cpu.c and ops.cpp)
-with FPGA_SPU_OPS=0 and 1. The harness replaces fpga_host.cpp: it compiles the production SPU v2 block, extracted
+"""TASK P1 SPU ops: drives real ggml graphs through the built libggml-cpu.so (its ggml-cpu.c and ops.cpp)
+with FPGA_SPU_OPS=0 and 1. The harness replaces fpga_host.cpp: it compiles the production SPU block, extracted
 from fpga_host.cpp, against a mock MY_IP window and a register model whose CTRL=1 runs a C++ emulator of RTL
 contract TASK_exp1 section 3.4. The harness symbols interpose libggml-cpu.so's fpga_* entry points (PLT calls).
 
@@ -53,38 +53,38 @@ def ordered_index(src, items):
 
 
 # ----- source checks -----
-BEGIN = "// ===== TASK P1 SPU v2 begin ====="
-END = "// ===== TASK P1 SPU v2 end ====="
+BEGIN = "// ===== TASK P1 SPU begin ====="
+END = "// ===== TASK P1 SPU end ====="
 assert SOURCE.count(BEGIN) == 1 and SOURCE.count(END) == 1
 BLOCK = SOURCE[SOURCE.index(BEGIN):SOURCE.index(END) + len(END)] + "\n"
 # RTL section 3.5 call order: gate, data writes, MODE/LEN/AUX, fence, CTRL=1, poll, OUT readback, CTRL=2.
-call_src = definition("static void spu2_call(", BLOCK)
-ordered_index(call_src, ["spu2_wait_quiescent(c.mode)", "g_vpu + SPU_IN_BASE", "g_vpu + SPU2_INB_BASE",
-                         "g_vpu + SPU2_MASK_BASE", "g_vpu + SPU2_ROPE_BASE", "spu2_run("])
-run_src = definition("static void spu2_run(", BLOCK)
+call_src = definition("static void spu_call(", BLOCK)
+ordered_index(call_src, ["spu_wait_quiescent(c.mode)", "g_vpu + SPU_IN_BASE", "g_vpu + SPU_INB_BASE",
+                         "g_vpu + SPU_MASK_BASE", "g_vpu + SPU_ROPE_BASE", "spu_run("])
+run_src = definition("static void spu_run(", BLOCK)
 ordered_index(run_src, ["REG_SPU_MODE", "REG_SPU_LEN", "REG_SPU_AUX0", "REG_SPU_AUX3", "mmio_fence();",
-                        "REG_SPU_CTRL, CTRL_START", "SPU2_CTRL_ERROR", "spu2_read_out(mode, g_spu2_out",
+                        "REG_SPU_CTRL, CTRL_START", "SPU_CTRL_ERROR", "spu_read_out(mode, g_spu_out",
                         "st.read_us +=", "REG_SPU_CTRL, CTRL_CLEAR_DONE"])
 assert "retry" not in run_src.lower().replace("never retried", "")
 # TASK P1b OUT readback: one CTRL2.EN read, then the copy, then ldp from the DDR staging; every failure is fatal.
-read_src = definition("static bool spu2_read_out(", BLOCK)
-ordered_index(read_src, ["g_spu2_read_zdma && bytes >= SPU2_ZDMA_MIN_BYTES", "g_dma->ZDMA_CH_CTRL2",
-                         "ZDMA_CTRL2_EN", "channel busy at SPU call", "fpga_dma_copy(LMM_BASE_PHYS + (uint64_t) SPU2_OUT_BASE,"
-                         " DDR_BASE_PHYS + (uint64_t) SPU2_OUT_DDR_OFF", "SPU v2 ZDMA read failed",
-                         "ddr_ptr(SPU2_OUT_DDR_OFF, bytes)", "return true;", "g_vpu + SPU2_OUT_BASE", "return false;"])
+read_src = definition("static bool spu_read_out(", BLOCK)
+ordered_index(read_src, ["g_spu_read_zdma && bytes >= SPU_ZDMA_MIN_BYTES", "g_dma->ZDMA_CH_CTRL2",
+                         "ZDMA_CTRL2_EN", "channel busy at SPU call", "fpga_dma_copy(LMM_BASE_PHYS + (uint64_t) SPU_OPS_OUT_BASE,"
+                         " DDR_BASE_PHYS + (uint64_t) SPU_OPS_OUT_DDR_OFF", "SPU ZDMA read failed",
+                         "ddr_ptr(SPU_OPS_OUT_DDR_OFF, bytes)", "return true;", "g_vpu + SPU_OPS_OUT_BASE", "return false;"])
 assert read_src.count("g_dma->ZDMA_CH_CTRL2") == 1 and "while" not in read_src
-for c in ["SPU2_OUT_DDR_OFF       = 0x003E0000;", "SPU2_OUT_DDR_BYTES     = 0x00010000;",
-          "SPU2_ZDMA_MIN_BYTES    = 2048;"]:
+for c in ["SPU_OPS_OUT_DDR_OFF       = 0x003E0000;", "SPU_OPS_OUT_DDR_BYTES     = 0x00010000;",
+          "SPU_ZDMA_MIN_BYTES    = 2048;"]:
     assert c in BLOCK, c
 ordered_index(definition("static void fpga_spu_ops_init(", BLOCK),
               ['getenv("FPGA_SPU_READ")', 'FPGA_SPU_READ must be mmio or zdma', "read=%s zdma_min_bytes=%zu",
-               "g_spu2_ready = true;"])
-gate_src = definition("static void spu2_wait_quiescent(", BLOCK)
-assert "SPU_STREAM_STATUS_QUIESCENT" in gate_src and "SPU2_STREAM_P3_LOCK" in gate_src
-assert "SPU2_STREAM_P3_LOCK     = 1U << 5" in BLOCK
-lock_src = definition("static void spu2_dispatch(", BLOCK)
+               "g_spu_ready = true;"])
+gate_src = definition("static void spu_wait_quiescent(", BLOCK)
+assert "SPU_STREAM_STATUS_QUIESCENT" in gate_src and "SPU_STREAM_P3_LOCK" in gate_src
+assert "SPU_STREAM_P3_LOCK     = 1U << 5" in BLOCK
+lock_src = definition("static void spu_dispatch(", BLOCK)
 ordered_index(lock_src, ["pthread_mutex_lock(&g_mutex)", "switch (node->op)", "pthread_mutex_unlock(&g_mutex)"])
-# The MY_IP map covers the SPU v2 windows; DDR_REQUIRED_BYTES is unchanged.
+# The MY_IP map covers the SPU windows; DDR_REQUIRED_BYTES is unchanged.
 assert "static constexpr size_t   DDR_REQUIRED_BYTES     = SPU_SCRATCH_END;" in SOURCE
 assert 'map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, VPU_MAP_BYTES, VPU_MAP_BYTES, "MY_IP/VPU",\n' \
        "                        VPU_MAP_BYTES," in SOURCE
@@ -194,7 +194,7 @@ static zdma_model_t Z = {};
 // IP -> DDR copy of the OUT window. Afterwards the OUT window is poisoned, so a reader that still used MMIO after
 // a ZDMA copy would see wrong data.
 static bool fpga_dma_copy(uint64_t src_phys, uint64_t dst_phys, size_t bytes, const char * tag) {
-    if (strcmp(tag, "SPU2_OUT") != 0) harness_fail("unexpected ZDMA tag");
+    if (strcmp(tag, "SPU_OPS_OUT") != 0) harness_fail("unexpected ZDMA tag");
     if ((g_dma_regs.ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U) harness_fail("ZDMA copy started on a busy channel");
     if (Z.fail) {
         fprintf(stderr, "[mock] ZDMA copy failure injected tag=%s bytes=%zu\n", tag, bytes);
@@ -543,12 +543,12 @@ static void run_all(const char * outdir) {
             ggml_tensor * w = f32(ctx, shapes[s][0]);
             fill(x, -3.0f, 3.0f, true);
             fill(w, 0.5f, 1.5f, true);
-            const long long calls0 = g_spu2_stats[0].calls;
+            const long long calls0 = g_spu_stats[0].calls;
             run(ctx, outdir, (std::string("rms_mul_") + std::to_string(s)).c_str(),
                 { ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w) });
             if (spu_on()) {
                 const long long want = s == 2 ? 2 : 1;
-                if (g_spu2_stats[0].calls - calls0 != want) harness_fail("RMSNORM_MUL call count");
+                if (g_spu_stats[0].calls - calls0 != want) harness_fail("RMSNORM_MUL call count");
                 if (memcmp(g_mem + 0x00400000, w->data, (size_t) shapes[s][0] * 4) != 0) {
                     harness_fail("fused RMS_NORM+MUL did not send the MUL weight to INB");
                 }
@@ -597,11 +597,11 @@ static void run_all(const char * outdir) {
             outs.push_back(rope(ctx, q, pos, nullptr, base));
             outs.push_back(rope(ctx, k, pos, nullptr, base));
         }
-        const long long writes0 = g_spu2_rope_writes;
+        const long long writes0 = g_spu_rope_writes;
         run(ctx, outdir, "rope_decode", outs);
         if (spu_on()) {
-            printf("[HARNESS] rope_decode_table_writes=%lld\n", g_spu2_rope_writes - writes0);
-            if (g_spu2_rope_writes - writes0 != 2) harness_fail("ROPE decode: expected 2 table writes for 6 calls");
+            printf("[HARNESS] rope_decode_table_writes=%lld\n", g_spu_rope_writes - writes0);
+            if (g_spu_rope_writes - writes0 != 2) harness_fail("ROPE decode: expected 2 table writes for 6 calls");
         }
         ggml_free(ctx);
     }
@@ -636,7 +636,7 @@ static void run_all(const char * outdir) {
         printf("[HARNESS] starts=%lld status_reads=%lld\n", R.starts, R.status_reads);
         printf("[HARNESS] zdma_copies=%lld zdma_bytes=%lld\n", Z.copies, Z.bytes);
         fpga_spu_ops_log(1);
-    } else if (R.starts != 0 || g_spu2_ready) {
+    } else if (R.starts != 0 || g_spu_ready) {
         harness_fail("FPGA_SPU_OPS=0 touched the SPU");
     }
 }
@@ -883,9 +883,9 @@ def main():
         failures += expect_fatal(exe, tmp, "FPGA_SPU_READ=foo", "plain", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "foo"},
                                  "FPGA_SPU_READ must be mmio or zdma (got 'foo')")
         failures += expect_fatal(exe, tmp, "zdma channel busy", "zbusy", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "zdma"},
-                                 "SPU v2 ZDMA read: channel busy at SPU call")
+                                 "SPU ZDMA read: channel busy at SPU call")
         failures += expect_fatal(exe, tmp, "zdma copy failed", "zfail", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "zdma"},
-                                 "SPU v2 ZDMA read failed bytes=4608")
+                                 "SPU ZDMA read failed bytes=4608")
         # The same injections are not reached with mmio: the run completes the graph (and then reports no abort).
         for case in ["zbusy", "zfail"]:
             r = run(exe, Path(tmp) / "fatal", case, {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "mmio"})

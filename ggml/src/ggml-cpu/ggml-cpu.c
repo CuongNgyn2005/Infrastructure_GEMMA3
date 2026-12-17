@@ -2960,7 +2960,7 @@ static bool           g_fpga_op_dump_dir_ok      = false;
 static int            g_fpga_op_dump_seq         = 0;
 static char           g_fpga_op_dump_prefix[320] = "";  // path prefix of the node being dumped
 
-// TASK P1: RMSNorm(+MUL), RoPE, Softmax and GEGLU nodes run on SPU v2 when FPGA_SPU_OPS=1 (default).
+// TASK P1: RMSNorm(+MUL), RoPE, Softmax and GEGLU nodes run on SPU when FPGA_SPU_OPS=1 (default).
 // Both flags are read once in ggml_cpu_init, so every compute thread sees the same values.
 static bool g_fpga_spu_ops_on    = false;
 static bool g_fpga_spu_verify_on = false;

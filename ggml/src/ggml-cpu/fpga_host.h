@@ -92,7 +92,7 @@ struct fpga_op_profile_bucket {
 int fpga_op_profile_get(struct fpga_op_profile_bucket * out, int max_buckets, int64_t * decode_graphs,
                         int64_t * graph_total_ns);
 
-// TASK P1: RMSNorm(+MUL), RoPE NEOX, Softmax and GEGLU on SPU v2 (fp32).
+// TASK P1: RMSNorm(+MUL), RoPE NEOX, Softmax and GEGLU on SPU (fp32).
 struct ggml_cgraph;
 // ops.cpp: the forward RoPE cos/sin cache of a ROPE node at position pos (ne0 floats, {cos, sin} pairs).
 void ggml_cpu_rope_cache_for_node(const struct ggml_tensor * dst, int64_t pos, float * cache);
