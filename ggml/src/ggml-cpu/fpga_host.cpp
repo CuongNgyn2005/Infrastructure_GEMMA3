@@ -7602,19 +7602,30 @@ struct spu2_call_t {
     size_t        out_n;      // OUT -> g_spu2_out
 };
 
+// Round SPU2 data writes up to whole 32-byte ldp/stp pairs so every MMIO store carries full 128-bit
+// strobes (narrow strobes are not XSim-tested on SPU2). Padding bytes are stale buffer data, ignored by RTL.
+static constexpr size_t SPU2_STORE_ALIGN = 32U;
+static_assert(sizeof(g_spu2_in) % SPU2_STORE_ALIGN == 0 && sizeof(g_spu2_inb) % SPU2_STORE_ALIGN == 0 &&
+              sizeof(g_spu2_mask) % SPU2_STORE_ALIGN == 0, "padded SPU2 stores stay inside the host buffers");
+
+static size_t spu2_store_bytes(size_t bytes) {
+    return (bytes + SPU2_STORE_ALIGN - 1U) & ~(SPU2_STORE_ALIGN - 1U);
+}
+
 static void spu2_call(const spu2_call_t & c, bool decode) {
     const long long t0 = monotonic_now_us();
     spu2_wait_quiescent(c.mode);
-    long long in_bytes = 0;
-    fpga_p2_residency_store(g_vpu + SPU_IN_BASE, reinterpret_cast<const uint8_t *>(g_spu2_in), c.in_n * sizeof(float));
-    in_bytes += (long long) (c.in_n * sizeof(float));
+    long long    in_bytes  = 0;
+    const size_t in_store  = spu2_store_bytes(c.in_n * sizeof(float));
+    fpga_p2_residency_store(g_vpu + SPU_IN_BASE, reinterpret_cast<const uint8_t *>(g_spu2_in), in_store);
+    in_bytes += (long long) in_store;
     if (c.inb_n > 0) {
-        fpga_p2_residency_store(g_vpu + SPU2_INB_BASE, reinterpret_cast<const uint8_t *>(g_spu2_inb),
-                                c.inb_n * sizeof(float));
-        in_bytes += (long long) (c.inb_n * sizeof(float));
+        const size_t inb_store = spu2_store_bytes(c.inb_n * sizeof(float));
+        fpga_p2_residency_store(g_vpu + SPU2_INB_BASE, reinterpret_cast<const uint8_t *>(g_spu2_inb), inb_store);
+        in_bytes += (long long) inb_store;
     }
     if (c.mask) {
-        const size_t mask_bytes = ((size_t) c.len + 7U) / 8U;
+        const size_t mask_bytes = spu2_store_bytes(((size_t) c.len + 7U) / 8U);
         fpga_p2_residency_store(g_vpu + SPU2_MASK_BASE, g_spu2_mask, mask_bytes);
         in_bytes += (long long) mask_bytes;
     }
