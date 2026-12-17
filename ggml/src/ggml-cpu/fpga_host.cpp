@@ -7393,6 +7393,14 @@ static_assert(SPU2_ROPE_MAX_DIM * sizeof(float) == SPU2_ROPE_SET_BYTES, "ROPE se
 static_assert(SPU2_MAX_ELEMS * sizeof(float) == SPU2_OUT_BASE - SPU2_INB_BASE, "INB window size");
 static_assert(SPU2_MAX_ELEMS / 8U == 0x800U, "MASK window holds 16384 bits");
 static_assert(SPU2_GELU_BASE + SPU2_GELU_BYTES <= VPU_MAP_BYTES, "GELU window inside the VPU map");
+// TASK P1b: FPGA_SPU_READ=zdma copies OUT reads of at least SPU2_ZDMA_MIN_BYTES to this DDR staging area.
+static constexpr uint32_t SPU2_OUT_DDR_OFF       = 0x003E0000;  // DDR staging for ZDMA OUT readback
+static constexpr uint32_t SPU2_OUT_DDR_BYTES     = 0x00010000;
+static constexpr size_t   SPU2_ZDMA_MIN_BYTES    = 2048;
+static_assert(SPU2_OUT_DDR_BYTES == SPU2_MAX_ELEMS * sizeof(float), "OUT staging holds a full OUT window");
+static_assert(SPU2_OUT_DDR_OFF >= ZDMA_CHAIN_DST_OFF + ZDMA_CHAIN_MAX * sizeof(zdma_linear_dscr_t), "OUT staging overlaps ZDMA chain descriptors");
+static_assert(SPU2_OUT_DDR_OFF + SPU2_OUT_DDR_BYTES <= DDR_REQUIRED_BYTES, "OUT staging inside the existing DDR map");
+static_assert((SPU2_OUT_DDR_OFF & 0xFFFU) == 0U, "OUT staging page aligned");
 
 extern "C" ggml_fp16_t ggml_table_gelu_f16[1 << 16];  // vec.cpp, filled by ggml_cpu_init
 
@@ -7443,6 +7451,9 @@ struct spu2_mode_stats_t {
     long long us;
     long long in_bytes;
     long long out_bytes;
+    long long read_us;     // OUT readback time inside spu2_run
+    long long zdma_reads;
+    long long mmio_reads;
 };
 
 struct spu2_rope_slot_t {
@@ -7460,6 +7471,7 @@ struct spu2_verify_stats_t {
 
 static bool                g_spu2_ready        = false;  // set by fpga_spu_ops_init when enabled and admitted
 static bool                g_spu2_gelu_loaded  = false;
+static bool                g_spu2_read_zdma    = false;  // FPGA_SPU_READ=zdma, read once in fpga_spu_ops_init
 static spu2_mode_stats_t   g_spu2_stats[SPU2_MODE_COUNT];
 static long long           g_spu2_errors       = 0;
 static long long           g_spu2_decode_calls = 0;
@@ -7503,8 +7515,18 @@ static void fpga_spu_ops_init(uint32_t spu_caps) {
     if (env.bad_form) {
         fpga_fatal("FPGA_SPU_ROPE_FORM must be 0, 1 or 2");
     }
-    fpga_log_line(true, "SPU_OPS_INIT", true, "enabled=%d rope_form=%d verify=%d spu_caps=0x%08x vpu_mapped=0x%zx",
-                  env.ops, env.rope_form, env.verify, spu_caps, g_vpu_map_size);
+    const char * read = getenv("FPGA_SPU_READ");
+    if (read == nullptr || strcmp(read, "mmio") == 0) {
+        g_spu2_read_zdma = false;
+    } else if (strcmp(read, "zdma") == 0) {
+        g_spu2_read_zdma = true;
+    } else {
+        fpga_fatal("FPGA_SPU_READ must be mmio or zdma (got '%s')", read);
+    }
+    fpga_log_line(true, "SPU_OPS_INIT", true,
+                  "enabled=%d rope_form=%d verify=%d spu_caps=0x%08x vpu_mapped=0x%zx read=%s zdma_min_bytes=%zu",
+                  env.ops, env.rope_form, env.verify, spu_caps, g_vpu_map_size, g_spu2_read_zdma ? "zdma" : "mmio",
+                  SPU2_ZDMA_MIN_BYTES);
     if (env.ops == 0) {
         return;
     }
@@ -7513,6 +7535,10 @@ static void fpga_spu_ops_init(uint32_t spu_caps) {
     }
     if (g_vpu_map_size < VPU_MAP_BYTES) {
         fpga_fatal("SPU v2 needs the VPU map to cover 0x%zx bytes, mapped=0x%zx", VPU_MAP_BYTES, g_vpu_map_size);
+    }
+    if (g_spu2_read_zdma && (!dma_is_mapped() || !ddr_range_fits(SPU2_OUT_DDR_OFF, SPU2_OUT_DDR_BYTES))) {
+        fpga_fatal("FPGA_SPU_READ=zdma needs the ZDMA channel and DDR 0x%08x+0x%x mapped (dma_mapped=%d ddr_mapped=0x%zx)",
+                   SPU2_OUT_DDR_OFF, SPU2_OUT_DDR_BYTES, dma_is_mapped() ? 1 : 0, g_ddr_map_size);
     }
     g_spu2_ready = true;
 }
@@ -7532,12 +7558,10 @@ static void spu2_wait_quiescent(uint8_t mode) {
     }
 }
 
-// OUT readback (128-bit MMIO in P1). One function so ZDMA can replace it later.
-static void spu2_read_out(float * dst, size_t n) {
-    const volatile uint8_t * src   = g_vpu + SPU2_OUT_BASE;
-    uint8_t *                d     = reinterpret_cast<uint8_t *>(dst);
-    const size_t             bytes = n * sizeof(float);
-    size_t                   i     = 0;
+// Copies bytes (a multiple of 4) from a device mapping: 32-byte ldp/stp pairs, then 64- and 32-bit reads.
+static void spu2_copy_from_device(const volatile uint8_t * src, float * dst, size_t bytes) {
+    uint8_t * d = reinterpret_cast<uint8_t *>(dst);
+    size_t    i = 0;
 #if defined(__aarch64__)
     for (; bytes - i >= 32U; i += 32U) {
         __asm__ __volatile__("ldp q16, q17, [%1]\n\tstp q16, q17, [%0]"
@@ -7552,6 +7576,30 @@ static void spu2_read_out(float * dst, size_t n) {
         const uint32_t word = *reinterpret_cast<const volatile uint32_t *>(src + i);
         memcpy(d + i, &word, sizeof(word));
     }
+}
+
+// OUT readback. FPGA_SPU_READ=zdma and at least SPU2_ZDMA_MIN_BYTES: ZDMA OUT -> DDR staging, then ldp from the
+// uncached DDR map (fpga_dma_copy_one already syncs device->cpu). Otherwise 128-bit MMIO from the OUT window.
+// A busy channel or a failed copy is fatal; there is no MMIO fallback. Returns true when ZDMA was used.
+static bool spu2_read_out(uint8_t mode, float * dst, size_t n) {
+    const size_t bytes = n * sizeof(float);
+    if (g_spu2_read_zdma && bytes >= SPU2_ZDMA_MIN_BYTES) {
+        const uint32_t ctrl2 = g_dma->ZDMA_CH_CTRL2;
+        if ((ctrl2 & ZDMA_CTRL2_EN) != 0U) {
+            ++g_spu2_errors;
+            fpga_fatal("SPU v2 ZDMA read: channel busy at SPU call mode=%s bytes=%zu ctrl2=0x%08x",
+                       spu2_mode_name(mode), bytes, ctrl2);
+        }
+        if (!fpga_dma_copy(LMM_BASE_PHYS + (uint64_t) SPU2_OUT_BASE, DDR_BASE_PHYS + (uint64_t) SPU2_OUT_DDR_OFF, bytes,
+                           "SPU2_OUT")) {
+            ++g_spu2_errors;
+            fpga_fatal("SPU v2 ZDMA read failed bytes=%zu mode=%s", bytes, spu2_mode_name(mode));
+        }
+        spu2_copy_from_device(ddr_ptr(SPU2_OUT_DDR_OFF, bytes), dst, bytes);
+        return true;
+    }
+    spu2_copy_from_device(g_vpu + SPU2_OUT_BASE, dst, bytes);
+    return false;
 }
 
 // RTL §3.5 steps 3-7: MODE/LEN/AUX, CTRL=1, poll done/error, OUT readback into g_spu2_out, CTRL=2.
@@ -7587,7 +7635,15 @@ static void spu2_run(uint8_t mode, uint32_t len, uint32_t aux0, uint32_t aux1, u
                    status);
     }
     mmio_fence();
-    spu2_read_out(g_spu2_out, out_n);
+    const long long     r0   = monotonic_now_us();
+    const bool          zdma = spu2_read_out(mode, g_spu2_out, out_n);
+    spu2_mode_stats_t & st   = g_spu2_stats[mode - SPU2_MODE_RMSNORM_MUL];
+    st.read_us += monotonic_now_us() - r0;
+    if (zdma) {
+        st.zdma_reads++;
+    } else {
+        st.mmio_reads++;
+    }
     vpu_wr32(REG_SPU_CTRL, CTRL_CLEAR_DONE);
 }
 
@@ -8104,9 +8160,12 @@ static void fpga_spu_ops_log(long long decode_tokens) {
         if (m + SPU2_MODE_RMSNORM_MUL == SPU2_MODE_ROPE_NEOX) {
             snprintf(extra, sizeof(extra), " table_writes=%lld", g_spu2_rope_writes);
         }
-        fpga_log_line(true, "SPU_OPS", true, "mode=%s calls=%lld us=%lld us_per_call=%.2f in_bytes=%lld out_bytes=%lld%s",
+        fpga_log_line(true, "SPU_OPS", true,
+                      "mode=%s calls=%lld us=%lld us_per_call=%.2f in_bytes=%lld out_bytes=%lld read_us=%lld "
+                      "zdma_reads=%lld mmio_reads=%lld%s",
                       spu2_mode_name((uint8_t) (SPU2_MODE_RMSNORM_MUL + m)), st.calls, st.us,
-                      st.calls > 0 ? (double) st.us / (double) st.calls : 0.0, st.in_bytes, st.out_bytes, extra);
+                      st.calls > 0 ? (double) st.us / (double) st.calls : 0.0, st.in_bytes, st.out_bytes, st.read_us,
+                      st.zdma_reads, st.mmio_reads, extra);
     }
     fpga_log_line(true, "SPU_OPS", true, "total_calls=%lld decode_calls=%lld calls_per_decode_token=%.1f errors=%lld",
                   total, g_spu2_decode_calls,

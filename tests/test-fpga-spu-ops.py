@@ -63,9 +63,22 @@ ordered_index(call_src, ["spu2_wait_quiescent(c.mode)", "g_vpu + SPU_IN_BASE", "
                          "g_vpu + SPU2_MASK_BASE", "g_vpu + SPU2_ROPE_BASE", "spu2_run("])
 run_src = definition("static void spu2_run(", BLOCK)
 ordered_index(run_src, ["REG_SPU_MODE", "REG_SPU_LEN", "REG_SPU_AUX0", "REG_SPU_AUX3", "mmio_fence();",
-                        "REG_SPU_CTRL, CTRL_START", "SPU2_CTRL_ERROR", "spu2_read_out(g_spu2_out",
-                        "REG_SPU_CTRL, CTRL_CLEAR_DONE"])
+                        "REG_SPU_CTRL, CTRL_START", "SPU2_CTRL_ERROR", "spu2_read_out(mode, g_spu2_out",
+                        "st.read_us +=", "REG_SPU_CTRL, CTRL_CLEAR_DONE"])
 assert "retry" not in run_src.lower().replace("never retried", "")
+# TASK P1b OUT readback: one CTRL2.EN read, then the copy, then ldp from the DDR staging; every failure is fatal.
+read_src = definition("static bool spu2_read_out(", BLOCK)
+ordered_index(read_src, ["g_spu2_read_zdma && bytes >= SPU2_ZDMA_MIN_BYTES", "g_dma->ZDMA_CH_CTRL2",
+                         "ZDMA_CTRL2_EN", "channel busy at SPU call", "fpga_dma_copy(LMM_BASE_PHYS + (uint64_t) SPU2_OUT_BASE,"
+                         " DDR_BASE_PHYS + (uint64_t) SPU2_OUT_DDR_OFF", "SPU v2 ZDMA read failed",
+                         "ddr_ptr(SPU2_OUT_DDR_OFF, bytes)", "return true;", "g_vpu + SPU2_OUT_BASE", "return false;"])
+assert read_src.count("g_dma->ZDMA_CH_CTRL2") == 1 and "while" not in read_src
+for c in ["SPU2_OUT_DDR_OFF       = 0x003E0000;", "SPU2_OUT_DDR_BYTES     = 0x00010000;",
+          "SPU2_ZDMA_MIN_BYTES    = 2048;"]:
+    assert c in BLOCK, c
+ordered_index(definition("static void fpga_spu_ops_init(", BLOCK),
+              ['getenv("FPGA_SPU_READ")', 'FPGA_SPU_READ must be mmio or zdma', "read=%s zdma_min_bytes=%zu",
+               "g_spu2_ready = true;"])
 gate_src = definition("static void spu2_wait_quiescent(", BLOCK)
 assert "SPU_STREAM_STATUS_QUIESCENT" in gate_src and "SPU2_STREAM_P3_LOCK" in gate_src
 assert "SPU2_STREAM_P3_LOCK     = 1U << 5" in BLOCK
@@ -149,6 +162,54 @@ static inline void mmio_fence(void) {
 static void harness_fail(const char * what) {
     fprintf(stderr, "HARNESS FAIL: %s\n", what);
     abort();
+}
+
+// ----- DDR map and ZDMA channel (TASK P1b) -----
+static uint8_t * g_ddr_mem      = static_cast<uint8_t *>(calloc(1, DDR_REQUIRED_BYTES));
+static size_t    g_ddr_map_size = DDR_REQUIRED_BYTES;
+
+static bool ddr_range_fits(uint32_t off, size_t bytes) {
+    return bytes != 0U && (size_t) off <= g_ddr_map_size && bytes <= g_ddr_map_size - (size_t) off;
+}
+static uint8_t * ddr_ptr(uint32_t off, size_t bytes) {
+    if (!ddr_range_fits(off, bytes)) harness_fail("ddr_ptr out of range");
+    return g_ddr_mem + off;
+}
+
+struct dma_ctrl {
+    uint32_t ZDMA_CH_CTRL2;
+};
+static dma_ctrl              g_dma_regs = {};
+static volatile dma_ctrl *   g_dma      = &g_dma_regs;
+static bool dma_is_mapped(void) { return true; }
+
+struct zdma_model_t {
+    bool      busy;    // CTRL2.EN set when the SPU readback looks at the channel
+    bool      fail;    // fpga_dma_copy returns false
+    long long copies;
+    long long bytes;
+};
+static zdma_model_t Z = {};
+
+// IP -> DDR copy of the OUT window. Afterwards the OUT window is poisoned, so a reader that still used MMIO after
+// a ZDMA copy would see wrong data.
+static bool fpga_dma_copy(uint64_t src_phys, uint64_t dst_phys, size_t bytes, const char * tag) {
+    if (strcmp(tag, "SPU2_OUT") != 0) harness_fail("unexpected ZDMA tag");
+    if ((g_dma_regs.ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) != 0U) harness_fail("ZDMA copy started on a busy channel");
+    if (Z.fail) {
+        fprintf(stderr, "[mock] ZDMA copy failure injected tag=%s bytes=%zu\n", tag, bytes);
+        return false;
+    }
+    if (src_phys < (uint64_t) LMM_BASE_PHYS || dst_phys < DDR_BASE_PHYS) harness_fail("ZDMA address base");
+    const uint64_t src_off = src_phys - (uint64_t) LMM_BASE_PHYS;
+    const uint64_t dst_off = dst_phys - DDR_BASE_PHYS;
+    if (src_off != 0x00410000U || bytes > 0x10000U || bytes % 4U != 0U) harness_fail("ZDMA source is not the OUT window");
+    if (dst_off != 0x003E0000U || !ddr_range_fits((uint32_t) dst_off, bytes)) harness_fail("ZDMA destination");
+    memcpy(g_ddr_mem + dst_off, g_mem + src_off, bytes);
+    memset(g_mem + src_off, 0xA5, bytes);
+    Z.copies++;
+    Z.bytes += (long long) bytes;
+    return true;
 }
 
 // ----- register model -----
@@ -573,6 +634,7 @@ static void run_all(const char * outdir) {
         if (R.starts != R.clears) harness_fail("every start needs one clear_done");
         if (R.status_reads < R.starts * (R.gate_closed_per_call + 1)) harness_fail("stream gate was not polled");
         printf("[HARNESS] starts=%lld status_reads=%lld\n", R.starts, R.status_reads);
+        printf("[HARNESS] zdma_copies=%lld zdma_bytes=%lld\n", Z.copies, Z.bytes);
         fpga_spu_ops_log(1);
     } else if (R.starts != 0 || g_spu2_ready) {
         harness_fail("FPGA_SPU_OPS=0 touched the SPU");
@@ -607,8 +669,11 @@ static void run_fatal(const char * which) {
         ggml_tensor * x = f32(ctx, 256, 4, 1);
         fill(x, -1, 1, false);
         run(ctx, "/tmp", "fatal", { rope(ctx, x, positions(ctx, { 1 }), nullptr, 10000.0f, 0) });
-    } else if (w == "err5" || w == "stuck") {
-        if (w == "err5") R.inject_error = 5; else R.stuck_gate = true;
+    } else if (w == "err5" || w == "stuck" || w == "plain" || w == "zbusy" || w == "zfail") {
+        if (w == "err5") R.inject_error = 5;
+        if (w == "stuck") R.stuck_gate = true;
+        if (w == "zbusy") g_dma_regs.ZDMA_CH_CTRL2 = ZDMA_CTRL2_EN;
+        if (w == "zfail") Z.fail = true;
         ggml_tensor * x = f32(ctx, 1152);
         ggml_tensor * g = f32(ctx, 1152);
         fill(x, -1, 1, false); fill(g, -1, 1, false);
@@ -633,7 +698,11 @@ int main(int argc, char ** argv) {
 '''
 
 CONSTS = "".join(constant(n) for n in ["REG_SPU_CTRL", "REG_SPU_STREAM_STATUS", "SPU_STREAM_STATUS_QUIESCENT",
-                                       "CTRL_START", "CTRL_CLEAR_DONE", "VPU_MAP_BYTES"])
+                                       "CTRL_START", "CTRL_CLEAR_DONE", "VPU_MAP_BYTES", "DDR_BASE_PHYS",
+                                       "SPU_SCRATCH_BASE", "SPU_SCRATCH_END", "DDR_REQUIRED_BYTES", "ZDMA_CTRL2_EN",
+                                       "ZDMA_CHAIN_MAX", "ZDMA_CHAIN_DST_OFF"])
+CONSTS += re.search(r"#define LMM_BASE_PHYS [^\n]+\n", SOURCE).group(0)
+CONSTS += re.search(r"struct zdma_linear_dscr_t \{[^}]*\};\n", SOURCE).group(0)
 HELPERS = definition("static void fpga_p2_residency_store(") + "\n\n" + \
           definition("static size_t fpga_p2_residency_mismatch(") + "\n"
 HARNESS = PRELUDE + CONSTS + MOCK + HELPERS + BLOCK + STUBS + MAIN
@@ -673,11 +742,47 @@ def compare(ref, got):
 
 def run(exe, outdir, case, env_extra):
     env = dict(os.environ)
-    for k in ["FPGA_SPU_OPS", "FPGA_SPU_VERIFY", "FPGA_SPU_ROPE_FORM", "OMP_NUM_THREADS"]:
+    for k in ["FPGA_SPU_OPS", "FPGA_SPU_VERIFY", "FPGA_SPU_ROPE_FORM", "FPGA_SPU_READ", "OMP_NUM_THREADS"]:
         env.pop(k, None)
     env.update(env_extra)
     os.makedirs(outdir, exist_ok=True)
     return subprocess.run([str(exe), str(outdir), case], env=env, capture_output=True, text=True, timeout=600)
+
+
+def check_read_stats(tag, read, stdout):
+    """FPGA_SPU_READ accounting: every OUT read is counted once; ZDMA reads match the mock ZDMA copies."""
+    fails = []
+    modes = {m: (int(c), int(z), int(o)) for m, c, z, o in
+             re.findall(r"\[SPU_OPS\] mode=(\w+) calls=(\d+) .* zdma_reads=(\d+) mmio_reads=(\d+)", stdout)}
+    copies = re.search(r"\[HARNESS\] zdma_copies=(\d+)", stdout)
+    if len(modes) != 4 or copies is None:
+        return [f"{tag}: missing [SPU_OPS] read stats or zdma_copies"]
+    copies = int(copies.group(1))
+    init = re.search(r"\[SPU_OPS_INIT\] .* read=(\w+) zdma_min_bytes=2048", stdout)
+    if init is None or init.group(1) != read:
+        fails.append(f"{tag}: [SPU_OPS_INIT] does not report read={read} zdma_min_bytes=2048")
+    for m, (calls, z, o) in modes.items():
+        if z + o != calls:
+            fails.append(f"{tag} {m}: zdma_reads+mmio_reads={z + o} != calls={calls}")
+    total_z = sum(z for _, z, _ in modes.values())
+    if copies != total_z:
+        fails.append(f"{tag}: mock ZDMA copies={copies} != sum zdma_reads={total_z}")
+    if read == "mmio" and total_z != 0:
+        fails.append(f"{tag}: read=mmio used ZDMA {total_z} times")
+    if read == "zdma":
+        for m in ["RMSNORM_MUL", "SOFTMAX", "GEGLU"]:
+            if modes[m][1] == 0:
+                fails.append(f"{tag} {m}: zdma_reads=0")
+        if modes["ROPE_NEOX"][2] == 0:
+            fails.append(f"{tag}: ROPE K reads (1 KiB < 2048 B) should stay on MMIO")
+    return fails
+
+
+def expect_fatal(exe, tmp, tag, case, env, msg):
+    r = run(exe, Path(tmp) / "fatal", case, env)
+    ok = r.returncode != 0 and msg.lower() in r.stderr.lower() and "HARNESS FAIL" not in r.stderr
+    print(f"fatal {tag}: {'ok' if ok else 'FAIL'}")
+    return [] if ok else [f"fatal {tag}: rc={r.returncode} stderr={r.stderr[-500:]}"]
 
 
 def main():
@@ -703,64 +808,91 @@ def main():
         ref = read_bins(Path(tmp) / "ref")
         assert len(ref) >= 18, sorted(ref)
 
-        rope_ok_forms = []
+        results = {}
+        for read in ["mmio", "zdma"]:
+            rope_ok_forms = []
+            for form in "012":
+                tag = f"read={read} FORM {form}"
+                r = run(exe, Path(tmp) / f"spu_{read}{form}", "all",
+                        {"FPGA_SPU_OPS": "1", "FPGA_SPU_ROPE_FORM": form, "FPGA_SPU_READ": read})
+                if r.returncode != 0 or "HARNESS DONE" not in r.stdout:
+                    failures.append(f"{tag} run failed rc={r.returncode}: {r.stderr[-2000:]}")
+                    continue
+                got = read_bins(Path(tmp) / f"spu_{read}{form}")
+                assert sorted(got) == sorted(ref)
+                results[(read, form)] = got
+                rope_mism = 0
+                for name in sorted(ref):
+                    mism, maxulp, nans, zeros = compare(ref[name], got[name])
+                    if name.startswith(("rms", "geglu")):
+                        print(f"{tag} {name}: n={len(ref[name])} mismatches={mism}")
+                        if mism:
+                            failures.append(f"{tag} {name}: {mism} mismatches (need 0)")
+                    elif name.startswith("rope"):
+                        print(f"{tag} {name}: n={len(ref[name])} mismatches={mism} max_ulp={maxulp}")
+                        rope_mism += mism
+                    else:
+                        print(f"{tag} {name}: n={len(ref[name])} mismatches={mism} max_ulp={maxulp} "
+                              f"nan={nans} zero_pos_err={zeros} (plumbing check, x86 expf != NEON)")
+                        if maxulp > 2 or nans or zeros:
+                            failures.append(f"{tag} {name}: max_ulp={maxulp} nan={nans} zero_pos_err={zeros}")
+                if rope_mism == 0:
+                    rope_ok_forms.append(form)
+                for line in r.stdout.splitlines():
+                    if line.startswith(("[SPU_OPS]", "[HARNESS]", "[SPU_GELU_TABLE]", "[SPU_OPS_INIT]")):
+                        print(f"  {line}")
+                failures += check_read_stats(tag, read, r.stdout)
+            print(f"read={read}: ROPE forms with 0 mismatches on this x86 build: {rope_ok_forms or 'none'}")
+            if not rope_ok_forms:
+                failures.append(f"read={read} ROPE: no FORM matches the CPU")
+
+            vform = rope_ok_forms[0] if rope_ok_forms else "1"
+            v = run(exe, Path(tmp) / f"verify_{read}", "all", {"FPGA_SPU_OPS": "1", "FPGA_SPU_VERIFY": "1",
+                                                                 "FPGA_SPU_ROPE_FORM": vform, "FPGA_SPU_READ": read})
+            if v.returncode != 0 or "HARNESS DONE" not in v.stdout:
+                failures.append(f"read={read} verify run failed: {v.stderr[-2000:]}")
+            else:
+                got = read_bins(Path(tmp) / f"verify_{read}")
+                if any(got[n] != ref[n] for n in ref):
+                    failures.append(f"read={read} verify mode changed the CPU output")
+                stats = dict(re.findall(r"\[SPU_VERIFY\] op=(\w+) compared=\d+ mismatches=(\d+)", v.stdout))
+                print(f"read={read} verify:", [l for l in v.stdout.splitlines()
+                                               if l.startswith("[SPU_VERIFY] op=") and "compared" in l])
+                for op in ["RMSNORM_MUL", "GEGLU", "ROPE_NEOX"]:
+                    if stats.get(op) != "0":
+                        failures.append(f"read={read} verify {op} mismatches={stats.get(op)}")
+                failures += check_read_stats(f"read={read} verify", read, v.stdout)
+
+            fatal = {"fa": "FLASH_ATTN_EXT would run softmax on the CPU", "gelu": "UNARY gelu must not run",
+                     "swiglu": "GLU op swiglu must not run", "badmask": "mask value not 0/-inf",
+                     "ropenorm": "ROPE: only NEOX", "err5": "error code=5 (STREAM_BUSY)",
+                     "stuck": "stream gate not open"}
+            for case, msg in fatal.items():
+                failures += expect_fatal(exe, tmp, f"read={read} {case}", case,
+                                         {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": read}, msg)
+
+        # The same input read through ZDMA and through MMIO gives the same bits.
         for form in "012":
-            r = run(exe, Path(tmp) / f"spu{form}", "all", {"FPGA_SPU_OPS": "1", "FPGA_SPU_ROPE_FORM": form})
-            if r.returncode != 0 or "HARNESS DONE" not in r.stdout:
-                failures.append(f"FORM {form} run failed rc={r.returncode}: {r.stderr[-2000:]}")
-                continue
-            got = read_bins(Path(tmp) / f"spu{form}")
-            assert sorted(got) == sorted(ref)
-            rope_mism = 0
-            for name in sorted(ref):
-                mism, maxulp, nans, zeros = compare(ref[name], got[name])
-                if name.startswith(("rms", "geglu")):
-                    print(f"FORM {form} {name}: n={len(ref[name])} mismatches={mism}")
-                    if mism:
-                        failures.append(f"FORM {form} {name}: {mism} mismatches (need 0)")
-                elif name.startswith("rope"):
-                    print(f"FORM {form} {name}: n={len(ref[name])} mismatches={mism} max_ulp={maxulp}")
-                    rope_mism += mism
-                else:
-                    print(f"FORM {form} {name}: n={len(ref[name])} mismatches={mism} max_ulp={maxulp} "
-                          f"nan={nans} zero_pos_err={zeros} (plumbing check, x86 expf != NEON)")
-                    if maxulp > 2 or nans or zeros:
-                        failures.append(f"FORM {form} {name}: max_ulp={maxulp} nan={nans} zero_pos_err={zeros}")
-            if rope_mism == 0:
-                rope_ok_forms.append(form)
-            for line in r.stdout.splitlines():
-                if line.startswith(("[SPU_OPS]", "[HARNESS]", "[SPU_GELU_TABLE]")):
-                    print(f"  {line}")
-        print(f"ROPE forms with 0 mismatches on this x86 build: {rope_ok_forms or 'none'}")
-        if not rope_ok_forms:
-            failures.append("ROPE: no FORM matches the CPU")
+            if ("mmio", form) in results and ("zdma", form) in results:
+                diff = [n for n in ref if results[("mmio", form)][n] != results[("zdma", form)][n]]
+                print(f"FORM {form}: zdma vs mmio outputs differing: {diff or 'none'}")
+                if diff:
+                    failures.append(f"FORM {form}: zdma output differs from mmio in {diff}")
 
-        vform = rope_ok_forms[0] if rope_ok_forms else "1"
-        v = run(exe, Path(tmp) / "verify", "all", {"FPGA_SPU_OPS": "1", "FPGA_SPU_VERIFY": "1",
-                                                     "FPGA_SPU_ROPE_FORM": vform})
-        if v.returncode != 0 or "HARNESS DONE" not in v.stdout:
-            failures.append(f"verify run failed: {v.stderr[-2000:]}")
-        else:
-            got = read_bins(Path(tmp) / "verify")
-            if any(got[n] != ref[n] for n in ref):
-                failures.append("verify mode changed the CPU output")
-            stats = dict(re.findall(r"\[SPU_VERIFY\] op=(\w+) compared=\d+ mismatches=(\d+)", v.stdout))
-            print("verify:", [l for l in v.stdout.splitlines() if l.startswith("[SPU_VERIFY] op=") and
-                              "compared" in l])
-            for op in ["RMSNORM_MUL", "GEGLU", "ROPE_NEOX"]:
-                if stats.get(op) != "0":
-                    failures.append(f"verify {op} mismatches={stats.get(op)}")
-
-        fatal = {"fa": "FLASH_ATTN_EXT would run softmax on the CPU", "gelu": "UNARY gelu must not run",
-                 "swiglu": "GLU op swiglu must not run", "badmask": "mask value not 0/-inf",
-                 "ropenorm": "ROPE: only NEOX", "err5": "error code=5 (STREAM_BUSY)",
-                 "stuck": "stream gate not open"}
-        for case, msg in fatal.items():
-            r = run(exe, Path(tmp) / "fatal", case, {"FPGA_SPU_OPS": "1"})
-            ok = r.returncode != 0 and msg.lower() in r.stderr.lower() and "HARNESS FAIL" not in r.stderr
-            print(f"fatal {case}: {'ok' if ok else 'FAIL'}")
+        # TASK P1b fatal cases: bad FPGA_SPU_READ, busy ZDMA channel, failed ZDMA copy. No MMIO fallback.
+        failures += expect_fatal(exe, tmp, "FPGA_SPU_READ=foo", "plain", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "foo"},
+                                 "FPGA_SPU_READ must be mmio or zdma (got 'foo')")
+        failures += expect_fatal(exe, tmp, "zdma channel busy", "zbusy", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "zdma"},
+                                 "SPU v2 ZDMA read: channel busy at SPU call")
+        failures += expect_fatal(exe, tmp, "zdma copy failed", "zfail", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "zdma"},
+                                 "SPU v2 ZDMA read failed bytes=4608")
+        # The same injections are not reached with mmio: the run completes the graph (and then reports no abort).
+        for case in ["zbusy", "zfail"]:
+            r = run(exe, Path(tmp) / "fatal", case, {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "mmio"})
+            ok = r.returncode != 0 and "fatal case did not abort" in r.stderr
+            print(f"read=mmio {case}: ZDMA not used ({'ok' if ok else 'FAIL'})")
             if not ok:
-                failures.append(f"fatal {case}: rc={r.returncode} stderr={r.stderr[-500:]}")
+                failures.append(f"read=mmio {case}: rc={r.returncode} stderr={r.stderr[-500:]}")
         r = run(exe, Path(tmp) / "fatal", "fa", {"FPGA_SPU_OPS": "0"})
         if r.returncode == 0 or "fatal case did not abort" not in r.stderr:
             failures.append("FPGA_SPU_OPS=0: FLASH_ATTN_EXT should run on the CPU")
