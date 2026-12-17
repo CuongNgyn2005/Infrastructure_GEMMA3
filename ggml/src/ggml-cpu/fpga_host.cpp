@@ -1197,7 +1197,9 @@ static void fpga_report_ignored_env() {
     static const char * const kept[] = {
         "FPGA_P2_RESIDENCY_MB", "FPGA_P2_CYCLE_PHASES", "FPGA_VPU_UIO", "FPGA_DDR_UIO",
         "FPGA_DMA_UIO",         "FPGA_DMA_PROFILE",     "FPGA_TEARDOWN_TRACE",
-        "FPGA_BW_REPORT",       "FPGA_DUAL_WEIGHT",
+        "FPGA_BW_REPORT",       "FPGA_DUAL_WEIGHT",     "FPGA_SPU_OPS",         "FPGA_SPU_READ",
+        "FPGA_SPU_VERIFY",      "FPGA_SPU_ROPE_FORM",   "FPGA_SPU_MMIO_BENCH",  "FPGA_OP_PROFILE",
+        "FPGA_OP_DUMP",
     };
     for (char ** entry = environ; entry && *entry; ++entry) {
         if (strncmp(*entry, "FPGA_", 5) != 0) {
