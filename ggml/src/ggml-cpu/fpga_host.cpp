@@ -7147,7 +7147,7 @@ static void fpga_bandwidth_start(void) {
     fpga_bandwidth_dual_probe();
 }
 
-// FPD_SLCR AFI_FS: read once at start-up, never written, never kept mapped.
+// FPD_SLCR AFI_FS: data width of HPM0 (bits [9:8]) and HPM1 (bits [11:10]); never kept mapped.
 static constexpr uint64_t FPD_SLCR_AFI_FS_PHYS = 0x00000000FD615000ULL;
 
 static bool fpga_read_afi_fs(uint32_t * value) {
@@ -7165,6 +7165,76 @@ static bool fpga_read_afi_fs(uint32_t * value) {
     munmap(map, 4096);
     close(fd);
     return true;
+}
+
+// Read-only 32-bit read of one physical register through /dev/mem: maps the 4 KiB page that holds it.
+static bool fpga_read_phys32(uint64_t phys, uint32_t * value) {
+    *value = 0U;
+    if ((phys & 3ULL) != 0U) {
+        return false;
+    }
+    const int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    void * map = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, (off_t) (phys & ~0xFFFULL));
+    if (map == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    *value = *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(map) + (size_t) (phys & 0xFFFULL));
+    munmap(map, 4096);
+    close(fd);
+    return true;
+}
+
+// Loading a .bit does not set the PS side of the AXI ports. When a port is not 128 bits wide, sets the masked field of
+// its PS register and reads it back. An unreadable register is left to the later checks; a refused write is fatal.
+static void fpga_ps_set_port_width(const char * port, uint64_t phys, uint32_t mask, uint32_t want) {
+    uint32_t before = 0U;
+    if (!fpga_read_phys32(phys, &before)) {
+        fpga_log_line(true, "PS_PORT_WIDTH", true, "port=%s reg=0x%08llx action=unreadable", port,
+                      (unsigned long long) phys);
+        return;
+    }
+    if ((before & mask) == want) {
+        fpga_log_line(true, "PS_PORT_WIDTH", true, "port=%s reg=0x%08llx value=0x%08x action=none", port,
+                      (unsigned long long) phys, before);
+        return;
+    }
+    // Logged before the write, so the log names the register if the write itself kills the process.
+    fpga_log_line(true, "PS_PORT_WIDTH", true, "port=%s reg=0x%08llx value=0x%08x action=write", port,
+                  (unsigned long long) phys, before);
+    const int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        fpga_fatal("PS port %s is not 128 bits wide (reg=0x%08llx value=0x%08x) and /dev/mem cannot be opened for writing",
+                   port, (unsigned long long) phys, before);
+    }
+    void * map = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) (phys & ~0xFFFULL));
+    if (map == MAP_FAILED) {
+        close(fd);
+        fpga_fatal("PS port %s is not 128 bits wide (reg=0x%08llx value=0x%08x) and its register cannot be mapped for writing",
+                   port, (unsigned long long) phys, before);
+    }
+    volatile uint32_t * const reg =
+        reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(map) + (size_t) (phys & 0xFFFULL));
+    mmio_fence();
+    *reg = (before & ~mask) | want;
+    mmio_fence();
+    const uint32_t after = *reg;
+    munmap(map, 4096);
+    close(fd);
+    if ((after & mask) != want) {
+        fpga_fatal("PS port %s stays at the wrong width after the write: reg=0x%08llx before=0x%08x after=0x%08x", port,
+                   (unsigned long long) phys, before, after);
+    }
+    fpga_log_line(true, "PS_PORT_WIDTH", true, "port=%s reg=0x%08llx value=0x%08x action=done", port,
+                  (unsigned long long) phys, after);
+}
+
+// HPM0 and HPM1, before the first access to the PL: at 32 bits only registers on a 16-byte boundary read back right.
+static void fpga_ps_set_hpm_width(void) {
+    fpga_ps_set_port_width("HPM0_HPM1", FPD_SLCR_AFI_FS_PHYS, 0x00000F00U, 0x00000A00U);
 }
 
 static void fpga_dual_weight_read_counters(uint32_t (&out)[4]) {
@@ -8323,6 +8393,7 @@ int fpga_init(void) {
             "P2 pre-init ZDMA ownership gate failed; CTRL2.EN was set or passive registers were unavailable. No ZDMA "
             "initialization write was issued");
     }
+    fpga_ps_set_hpm_width();
     if (!fpga_dma_init()) {
         fpga_fatal("ZDMA init failed; refusing CPU fallback");
     }
