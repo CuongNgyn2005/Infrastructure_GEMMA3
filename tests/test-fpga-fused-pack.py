@@ -77,7 +77,6 @@ harness += source[task_start:source.index("static long long         g_p2_residen
 # wait and worker stop. Extract only the production worker functions needed by
 # this RAM test so additions to the host scheduler do not pull unrelated types.
 for worker_function in (
-        "static bool fpga_copy_weight_pair_range(",
         "static void * fpga_p2_pack_worker_main(",
         "static bool fpga_p2_pack_worker_start(",
         "static bool fpga_p2_pack_worker_next_generation(",

@@ -40,7 +40,7 @@ constexpr uint32_t APM_COUNT_RESET   = 0x00000002;
 constexpr uint32_t APM_BUSY_MASK     = 0x0203030F;
 constexpr uint32_t APM_OVERFLOW_MASK = 0x00001FF8;
 
-// The IP has one 128-bit AXI slave port clocked by pl0_ref.
+// Each AXI slave port of the IP is 128 bits wide and clocked by pl0_ref. WEIGHT uses two ports in dual mode.
 constexpr double PORT_BYTES_PER_CYCLE = 16.0;
 constexpr double PL_CLOCK_FALLBACK_HZ = 333333330.0;
 // 64-bit DDR4, four transfers per controller clock.
@@ -92,6 +92,7 @@ bool                     g_window_open = false;
 long long                g_dropped_windows = 0;
 std::string              g_apm_note;
 double                   g_dma_probe_gbps = 0.0;
+int                      g_weight_ports = 1;
 fpga_bw_dual_t           g_dual;
 bool                     g_dual_set = false;
 std::vector<bw_totals_t> g_groups;
@@ -241,7 +242,8 @@ void write_report() {
     }
 
     const double pl_hz        = read_clock_hz("pl0_ref");
-    const double port_ceiling = (pl_hz > 0.0 ? pl_hz : PL_CLOCK_FALLBACK_HZ) * PORT_BYTES_PER_CYCLE / 1e9;
+    const double one_port     = (pl_hz > 0.0 ? pl_hz : PL_CLOCK_FALLBACK_HZ) * PORT_BYTES_PER_CYCLE / 1e9;
+    const double port_ceiling = one_port * g_weight_ports;
     const double ddr_hz       = read_clock_hz("ddr_ref");
     const bool   ddr_hz_ok    = ddr_hz >= 400e6 && ddr_hz <= 600.1e6;
     const double ddr_ceiling  = (ddr_hz_ok ? ddr_hz : DDR_CLOCK_DESIGN_HZ) * DDR_BYTES_PER_CYCLE / 1e9;
@@ -293,13 +295,13 @@ void write_report() {
     std::vector<std::vector<std::string>> rows = {
         { "Dữ liệu", "MB", "Số lệnh DMA", "Thời gian (ms)", "Tốc độ (GB/s)", "So với trần cổng" }
     };
-    const auto dma_row = [&](const char * name, const fpga_bw_dma_t & d) {
+    const auto dma_row = [&](const char * name, const fpga_bw_dma_t & d, double ceiling) {
         const double rate = gbps((double) d.bytes, (double) d.busy_us);
         rows.push_back({ name, num((double) d.bytes / tokens / 1e6, 1), num((double) d.desc / tokens, 0),
-                         num((double) d.busy_us / tokens / 1000.0, 1), num(rate, 2), percent(rate, port_ceiling) });
+                         num((double) d.busy_us / tokens / 1000.0, 1), num(rate, 2), percent(rate, ceiling) });
     };
-    for (const size_t i : { 4U, 1U, 2U, 3U, 0U }) dma_row(names[i], all.dma[i]);
-    dma_row("Tổng", dma);
+    for (const size_t i : { 4U, 1U, 2U, 3U, 0U }) dma_row(names[i], all.dma[i], i == 4U || i == 1U ? port_ceiling : one_port);
+    dma_row("Tổng", dma, port_ceiling);
     fpga_log_table(rows);
 
     fprintf(fp, "\n3) AI ĐANG DÙNG DDR (trung bình cả token)\n");
@@ -346,7 +348,7 @@ void write_report() {
     write_dual(fp);
 
     fprintf(fp, "\nCách tính trần:\n");
-    fprintf(fp, "  Cổng vào IP = 16 byte x %.2f MHz%s\n", (pl_hz > 0.0 ? pl_hz : PL_CLOCK_FALLBACK_HZ) / 1e6,
+    fprintf(fp, "  Cổng vào IP = %d cổng x 16 byte x %.2f MHz%s\n", g_weight_ports, (pl_hz > 0.0 ? pl_hz : PL_CLOCK_FALLBACK_HZ) / 1e6,
             pl_hz > 0.0 ? " (xung đọc trên board)" : " (không đọc được xung, dùng giá trị đã biết)");
     fprintf(fp, "  DDR         = 8 byte x %.0f MT/s%s\n", (ddr_hz_ok ? ddr_hz : DDR_CLOCK_DESIGN_HZ) * 4.0 / 1e6,
             ddr_hz_ok ? " (xung đọc trên board)" : " (theo thiết kế Vivado, chưa đọc được trên board)");
@@ -363,7 +365,8 @@ bool fpga_bw_enabled() {
     return g_enabled == 1;
 }
 
-void fpga_bw_start(const char * apm_dev, size_t apm_bytes) {
+void fpga_bw_start(const char * apm_dev, size_t apm_bytes, int weight_ports) {
+    g_weight_ports = weight_ports;
     if (!fpga_bw_enabled() || g_apm_fd >= 0) return;
     const char * reason = apm_open(apm_dev, apm_bytes);
     if (reason) {

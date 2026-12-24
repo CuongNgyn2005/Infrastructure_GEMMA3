@@ -776,10 +776,10 @@ bool run_pipeline_case(int rows, int blocks, bool enabled, bool resident, int fa
     ggml_tensor tensor = {};
     std::vector<block_q8_0_t> acts((size_t) blocks);
     expected_pipeline_act_base = acts.data();
-    std::vector<float> values, act_scales;
+    std::vector<float> values;
     fpga_stage_totals_t totals = {};
     const bool ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(
-        &tensor, &tensor, acts, act_scales, &totals, "pipeline", 0, blocks * 32, rows, 1, blocks, values);
+        &tensor, &tensor, acts, &totals, "pipeline", 0, blocks * 32, rows, 1, blocks, values);
     assert(pending_generation == 0 && helper_submissions == helper_completions);
     if (failure || stale) {
         assert(!ok);

@@ -47,7 +47,7 @@ bool route(bool use_pl_scale_path, int64_t m, fpga_stage_totals_t * totals) {
     ggml_tensor tensor;
     const ggml_tensor * src0 = &tensor, * dst = &tensor;
     std::vector<block_q8_0_t> act_blocks_all(8);
-    std::vector<float> act_scales, accum;
+    std::vector<float> accum;
     const char * tensor_name = "test";
     int layer_id = 0;
     int64_t k=32, n=1, nb=1;

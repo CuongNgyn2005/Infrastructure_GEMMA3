@@ -162,16 +162,6 @@ void fpga_log_result_overlap(int graph_seq, bool enabled, long long jobs, long l
     fpga_log_finish_line(fp, false);
 }
 
-void fpga_log_q16_audit(const char * fmt, ...) {
-    if (fpga_log_fp() == stderr) {
-        return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    fpga_log_vline("Q16_AUDIT", true, fmt, ap);
-    va_end(ap);
-}
-
 void fpga_log_pack_breakdown(const char * scope, int graph_seq, long long tokens,
                              const fpga_pack_breakdown_log_t & data) {
     const long long other_us = data.total_us - data.serial_pack_us - data.dispatch_us -
@@ -549,7 +539,7 @@ void dma_profile_emit(const dma_profile_bucket & bucket, const char * scope, int
                 "Pack còn lại\n  Số lần finalize = %llu | Số byte còn lại = %llu | Pack còn lại(us) = %lld\n"
                 "Helper và finalize\n  Chờ helper(us) = %lld | Helper overlap(us) = %lld | Finalize(us) = %lld | Mẫu thời gian không hợp lệ = %llu\n"
                 "Phạm vi đo\n  Helper có overlap = 1 | Byte còn lại = chỉ WEIGHT | Chờ vô hiệu hóa khi lỗi = loại trừ\n"
-                "  Đồng hồ finalize = monotonic | Đồng hồ thành phần = realtime hiện có | Tổng các thành phần có thể khác finalize = 1\n",
+                "  Đồng hồ finalize = monotonic | Đồng hồ thành phần = monotonic | Tổng các thành phần có thể khác finalize = 1\n",
             log_scope(scope), graph_seq, graphs, bucket.finalize_count, bucket.residual_bytes, bucket.residual_us,
             bucket.helper_wait_us, bucket.helper_service_overlap_us, bucket.finalize_us,
             bucket.finalize_timing_invalid);
@@ -584,7 +574,7 @@ void fpga_dma_profile_log_config() {
     FILE * fp = fpga_log_fp();
     if (fp == stderr) return;
     fprintf(fp, "[DMA_PROFILE_CONFIG]\n  Bật = %d | Hợp lệ = %d | Mặc định = tắt\n"
-                "  Đồng hồ descriptor = monotonic | Đồng hồ finalize = monotonic | Đồng hồ thành phần = realtime hiện có\n"
+                "  Đồng hồ descriptor = monotonic | Đồng hồ finalize = monotonic | Đồng hồ thành phần = monotonic\n"
                 "  Đầu ra = chỉ file | Thu thập graph = khi bật profiler | Tổng cuối = cần cleanup bình thường\n",
             dma_profile_on ? 1 : 0, dma_config_valid ? 1 : 0);
     fpga_log_finish_line(fp, true);

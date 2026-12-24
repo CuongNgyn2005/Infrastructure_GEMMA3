@@ -623,9 +623,13 @@ static run_t matmul(int n, int nb, int max_rows, int max_blocks, uint32_t seed) 
     src0.data = weights.data(); src0.nb[1] = (size_t) nb * sizeof(block_q8_0); snprintf(src0.name, sizeof(src0.name), "w");
     run_t r = { false, std::vector<float>((size_t) n, -1.0f), std::vector<float>((size_t) n, 0.0f) };
     dst.data = r.out.data(); dst.nb[0] = sizeof(float); dst.nb[1] = (size_t) n * sizeof(float);
-    std::vector<float> act_scales((size_t) nb, 1.0f), accum;
+    std::vector<float> accum;
     fpga_stage_totals_t totals = {};
-    r.ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&src0, &dst, acts, act_scales, &totals, "w", 0, nb * 32, n, 1, nb, accum);
+#ifdef HAS_EARLY
+    r.ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&src0, &dst, acts, &totals, "w", 0, nb * 32, n, 1, nb, accum);
+#else  // 7e1d2db still takes the unused activation scales
+    r.ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&src0, &dst, acts, {}, &totals, "w", 0, nb * 32, n, 1, nb, accum);
+#endif
     for (int row0 = 0; row0 < n; row0 += max_rows) {
         const int rows = std::min(max_rows, n - row0);
         for (int k0 = 0; k0 < nb;) {

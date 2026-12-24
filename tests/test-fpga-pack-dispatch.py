@@ -80,7 +80,6 @@ static int checked_signal(pthread_cond_t * cv) {
 #define pthread_cond_signal checked_signal
 '''
 for worker_function in (
-        "static bool fpga_copy_weight_pair_range(",
         "static void * fpga_p2_pack_worker_main(",
         "static bool fpga_p2_pack_worker_start(",
         "static bool fpga_p2_pack_worker_next_generation(",
@@ -142,7 +141,6 @@ int main() {
                 rows, blocks, beats, 0, pairs, false, &ref_words));
             assert(fpga_p2_pack_worker_next_generation(&generation));
             task.generation = generation;
-            task.cached_words = i % 2 ? ref : nullptr;
             if (i % 3 == 0) std::this_thread::sleep_for(std::chrono::microseconds(20));
             assert(fpga_p2_pack_worker_submit(task));
             assert(fpga_pack_direct_weight_pair_range(dst, &tensor, input.data(), 0, 0,

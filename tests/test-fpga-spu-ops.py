@@ -15,12 +15,14 @@ Needs build_mem_linux (USE_FPGA=ON) built from this tree."""
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+DUMP_DIR = Path("/tmp/fpga_op_dump")
 REL = "ggml/src/ggml-cpu/fpga_host.cpp"
 SOURCE = (ROOT / REL).read_text(encoding="utf-8").replace("\r\n", "\n")
 CPU_C = (ROOT / "ggml/src/ggml-cpu/ggml-cpu.c").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -556,6 +558,16 @@ static void run_all(const char * outdir) {
             ggml_free(ctx);
         }
     }
+    {   // fused pair followed by another node (decode graph 1 for FPGA_OP_DUMP)
+        ggml_context * ctx = new_ctx();
+        ggml_tensor * x = f32(ctx, 1152);
+        ggml_tensor * w = f32(ctx, 1152);
+        fill(x, -3.0f, 3.0f, true);
+        fill(w, 0.5f, 1.5f, true);
+        ggml_tensor * y = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        run(ctx, outdir, "rms_mid", { y, ggml_add(ctx, y, x) });
+        ggml_free(ctx);
+    }
     {   // RMS_NORM with two users: not fused, weight 1.0 on the SPU, MUL and ADD on the CPU
         ggml_context * ctx = new_ctx();
         ggml_tensor * x = f32(ctx, 1152, 2);
@@ -807,6 +819,20 @@ def main():
         assert ref_run.returncode == 0 and "HARNESS DONE" in ref_run.stdout, ref_run.stdout + ref_run.stderr
         ref = read_bins(Path(tmp) / "ref")
         assert len(ref) >= 18, sorted(ref)
+
+        # FPGA_OP_DUMP of a fused RMS_NORM + MUL: src1 is the MUL's weight, dst is the MUL's result.
+        for graph, name in [("0", "rms_mul_0_0"), ("1", "rms_mid_0")]:
+            shutil.rmtree(DUMP_DIR, ignore_errors=True)
+            out = Path(tmp) / f"dump{graph}"
+            r = run(exe, out, "all", {"FPGA_SPU_OPS": "1", "FPGA_OP_DUMP": graph})
+            assert r.returncode == 0 and "HARNESS DONE" in r.stdout, r.stdout + r.stderr
+            dst = list(DUMP_DIR.glob("*_RMS_NORM_*_dst.bin"))
+            assert len(dst) == 1 and not list(DUMP_DIR.glob("*_MUL_*")), sorted(DUMP_DIR.iterdir())
+            assert dst[0].read_bytes() == (out / f"{name}.bin").read_bytes(), f"graph {graph}: dst is not the MUL"
+            weight = Path(str(dst[0]).replace("_dst.bin", "_src1.bin"))
+            assert weight.stat().st_size == 1152 * 4, "src1 is not the MUL weight"
+            assert "fused_mul=" in Path(str(dst[0]).replace("_dst.bin", ".txt")).read_text()
+        print("FPGA_OP_DUMP ok: fused RMS_NORM + MUL dumps the MUL result")
 
         results = {}
         for read in ["mmio", "zdma"]:

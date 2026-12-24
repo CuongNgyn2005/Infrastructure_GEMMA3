@@ -19,7 +19,8 @@ struct fpga_bw_dual_t {
 
 bool fpga_bw_enabled();
 // apm_dev is the UIO node of the DDR-controller monitor, or nullptr when it was not found.
-void fpga_bw_start(const char * apm_dev, size_t apm_bytes);
+// weight_ports is the number of IP slave ports that carry WEIGHT (1 or 2).
+void fpga_bw_start(const char * apm_dev, size_t apm_bytes, int weight_ports);
 void fpga_bw_set_dma_probe(double ddr_to_ddr_gbps);
 void fpga_bw_set_dual_probe(const fpga_bw_dual_t & result);
 // Counts DDR port 5 reads around one start-up probe run. begin returns false without the monitor.

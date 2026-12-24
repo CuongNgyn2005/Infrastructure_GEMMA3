@@ -17,7 +17,7 @@ def definition(signature):
 
 
 # HPM before the first PL access.
-init = SOURCE[SOURCE.index('fpga_p2_init_breadcrumb("phase=mapping begin")'):]
+init = SOURCE[SOURCE.index('if (!configure_ddr_mapping_policy())'):]
 order = [init.index(x) for x in (
     "p2_zdma_preinit_passive_gate()", "fpga_ps_set_hpm_width();", "fpga_dma_init()", "vpu_rd32(")]
 assert order == sorted(order), order

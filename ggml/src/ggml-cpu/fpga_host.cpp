@@ -42,7 +42,6 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -348,11 +347,8 @@ static constexpr bool k_fpga_pair_mem_ops = false;  // x86 builds exist only for
 
 // ===== 2. Global state =====
 
-__extension__ typedef unsigned __int128 fpga_uint128_t;
-__extension__ typedef __int128          fpga_int128_t;
-
 static const int g_log_flush_every            = 256;
-static bool      g_p2_init_requested          = false;  // init breadcrumbs also go to stderr
+static bool      g_p2_init_requested          = false;
 static bool      g_summary_detail_after_error = false;
 
 // GGML's block type: an upstream Q8_0 layout change becomes a compile error here.
@@ -547,7 +543,6 @@ typedef struct {
 
 typedef struct {
     std::vector<block_q8_0_t> act_blocks_all;
-    std::vector<float>        act_scales;
     std::vector<float>        accum;
 } fpga_scratch_t;
 
@@ -624,7 +619,6 @@ static long long g_summary_detail_decode_tokens = 0;
 static uint32_t g_next_job_id                   = 1;
 
 static bool              g_cleanup_done                               = false;
-static bool              g_p2_weight_residency_env_requested          = false;
 static bool              g_p2_weight_residency_requested              = false;
 static bool              g_p2_weight_residency_enabled                = false;
 static long long         g_p2_weight_residency_budget_mb              = 0;
@@ -664,7 +658,6 @@ static long long         g_p2_residency_probe_count                   = 0;
 static long long         g_p2_residency_probe_exhausted               = 0;
 static long long         g_p2_residency_host_metadata_hits            = 0;
 static long long         g_p2_residency_host_metadata_invalidations   = 0;
-static long long         g_p2_residency_volatile_ddr_reads            = 0;
 static long long         g_p2_residency_build_us                      = 0;
 static long long         g_p2_residency_select_us                     = 0;
 static long long         g_p2_residency_metadata_validate_us          = 0;
@@ -728,7 +721,6 @@ typedef struct {
     volatile uint32_t *        dst_words;
     size_t                     expected_words;
     uint64_t                   generation;
-    const uint32_t *           cached_words = nullptr; // Diagnostic copy only; production packs.
     const void *               activation_data_base = nullptr;
     volatile uint32_t *        scale_words = nullptr;
     size_t                     expected_scale_entries = 0;
@@ -761,7 +753,6 @@ typedef struct {
 } fpga_p2_pack_worker_state_t;
 static fpga_p2_pack_worker_state_t g_p2_pack_workers[3] = {};
 static long long         g_p2_residency_avoided_cpu_pack_bytes        = 0;
-static long long         g_p2_residency_avoided_ddr_to_ip_bytes       = 0;  // stays 0: hits still DMA to the IP
 static const int         g_runtime_max_rows                           = VPU_SAFE_RUNTIME_ROWS;
 static const int64_t     g_vocab_projection_min_n                     = 65536;
 static const long long   g_dma_timeout_us                             = FPGA_DEFAULT_DMA_TIMEOUT_US;
@@ -830,9 +821,7 @@ static bool      g_p3_matmul_active                    = false;
 static long long g_p3_mode_switches                    = 0;
 static long long g_p3_graph_mode_switches_start        = 0;
 
-static int       g_current_layer_id       = 0;
 static int       g_current_seq_pos        = 0;
-static int       g_is_attention_op        = 0;
 static long long g_attention_bypass_count = 0;
 
 enum fpga_bottleneck_category_t : int {
@@ -997,7 +986,6 @@ typedef struct {
     int                   host_step    = 0;
 } fpga_p2_prefetch_read_ctx_t;
 
-static void fpga_p2_init_breadcrumb(const char * fmt, ...);
 static void fpga_log_line(bool enabled, const char * tag, bool force_flush, const char * fmt, ...);
 static fpga_bottleneck_category_t fpga_bottleneck_category(const char * tensor_name);
 static void fpga_token_timing_reset(void);
@@ -1091,23 +1079,20 @@ static bool fpga_p2_residency_host_metadata_shape_valid(const fpga_p2_resident_t
 static fpga_pack_breakdown_log_t fpga_pack_detail_record(
         const std::array<long long, PACK_DETAIL_COUNT> & d);
 
-static bool fpga_p2_residency_has_reportable_activity();
 
 // ===== 3. Utilities: time, logging, fatal errors =====
 
-static long long now_us(void) {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    return (long long) tv.tv_sec * 1000000LL + (long long) tv.tv_usec;
-}
-
-// Durations use the monotonic clock; wall time can step under NTP.
+// Durations and timeouts use the monotonic clock; wall time can step under NTP.
 static long long monotonic_now_us(void) {
     struct timespec ts = {};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
     }
     return (long long) ts.tv_sec * 1000000LL + (long long) ts.tv_nsec / 1000LL;
+}
+
+static long long now_us(void) {
+    return monotonic_now_us();
 }
 
 static void fpga_fatal(const char * fmt, ...) {
@@ -1134,7 +1119,10 @@ static void fpga_fatal(const char * fmt, ...) {
     fpga_dma_profile_log_config();
     fpga_log_startup_begin();
     fflush(fpga_log_fp());
-    fpga_p2_init_breadcrumb("phase=failure reason=fpga_fatal");
+    if (g_p2_init_requested) {
+        fprintf(stderr, "[P2_INIT] version=%s phase=failure reason=fpga_fatal\n", FPGA_HOST_TRACE_VERSION);
+        fflush(stderr);
+    }
     abort();
 }
 
@@ -1227,21 +1215,6 @@ static void fpga_report_ignored_env() {
             LOGI("FPGA_ENV_IGNORED name=%s", name.c_str());
         }
     }
-}
-
-// Prints only the failure phase.
-static void fpga_p2_init_breadcrumb(const char * fmt, ...) {
-    if (!g_p2_init_requested || !fmt || strstr(fmt, "phase=failure") == nullptr) {
-        return;
-    }
-
-    fprintf(stderr, "[P2_INIT] version=%s ", FPGA_HOST_TRACE_VERSION);
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fprintf(stderr, "\n");
-    fflush(stderr);
 }
 
 static void fpga_log_line(bool enabled, const char * tag, bool force_flush, const char * fmt, ...) {
@@ -1687,30 +1660,19 @@ static void fpga_ddr_claim_exclusive(void) {
 
 static bool map_registers_dma_ddr(void) {
     fpga_ddr_claim_exclusive();
-    fpga_p2_init_breadcrumb("phase=mapping_zdma begin policy=uio_required");
     if (!map_uio_region("dma-controller", "FPGA_DMA_UIO", DMA_BASE_PHYS, sizeof(dma_ctrl), sizeof(dma_ctrl), "ZDMA",
                         0, &g_dma_map_base, &g_dma_map_size, nullptr, &g_dma_map_source, nullptr)) {
         fpga_fatal("Required UIO dma-controller mapping failed; refusing initialization");
     }
     g_dma = (volatile dma_ctrl *) g_dma_map_base;
-    fpga_p2_init_breadcrumb("phase=mapping_zdma pass source=%s size=0x%zx", g_dma_map_source.c_str(), g_dma_map_size);
 
     // Map only the register/local-memory window up to the SPU windows, not the whole advertised segment.
-    fpga_p2_init_breadcrumb(
-        "phase=mapping_my_ip begin required_phys=0x%llx required_offset=0 required_size=0x%zx policy=uio_required",
-        (unsigned long long) REG_BASE_PHYS, (size_t) VPU_MAP_BYTES);
     if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, VPU_MAP_BYTES, VPU_MAP_BYTES, "MY_IP/VPU",
                         VPU_MAP_BYTES, &g_vpu_map_base, &g_vpu_map_size, nullptr, &g_vpu_map_source, nullptr)) {
         fpga_fatal("Required UIO MY_IP mapping failed; refusing initialization");
     }
     g_vpu = (volatile uint8_t *) g_vpu_map_base;
-    fpga_p2_init_breadcrumb("phase=mapping_my_ip pass source=%s phys=0x%llx offset=0 size=0x%zx",
-                            g_vpu_map_source.c_str(), (unsigned long long) REG_BASE_PHYS, g_vpu_map_size);
 
-    fpga_p2_init_breadcrumb(
-        "phase=mapping_ddr begin policy=uio_required "
-        "phys=[0x%llx,0x%llx) required_size=0x%zx",
-        (unsigned long long) DDR_BASE_PHYS, (unsigned long long) DDR_END_EXCLUSIVE, DDR_REQUIRED_BYTES);
     if (!fpga_ddr_iomem_preflight()) {
         return false;
     }
@@ -1721,8 +1683,6 @@ static bool map_registers_dma_ddr(void) {
         fpga_fatal("Required UIO ddr_high mapping failed; refusing initialization");
     }
     g_ddr = (uint8_t *) g_ddr_map_base;
-    fpga_p2_init_breadcrumb("phase=mapping_ddr pass source=%s map_kind=%s size=0x%zx", g_ddr_map_source.c_str(),
-                            fpga_mapping_kind_name(g_ddr_mapping_kind), g_ddr_map_size);
     return true;
 }
 
@@ -1876,15 +1836,7 @@ static bool p2_zdma_preinit_passive_gate(void) {
         return false;
     }
 
-    const uint32_t ctrl2  = g_dma->ZDMA_CH_CTRL2;
-    const uint32_t status = g_dma->ZDMA_CH_STATUS;
-    const uint32_t isr    = g_dma->ZDMA_CH_ISR;
-    const uint32_t total  = g_dma->ZDMA_CH_TOTAL_BYTE;
-    fpga_p2_init_breadcrumb(
-        "phase=zdma_preinit ctrl2=0x%08x status=0x%08x isr=0x%08x total_bytes=0x%08x en=%d action=%s", ctrl2, status,
-        isr, total, (ctrl2 & ZDMA_CTRL2_EN) != 0U ? 1 : 0,
-        (ctrl2 & ZDMA_CTRL2_EN) != 0U ? "fail_closed_no_write" : "init_permitted");
-    return (ctrl2 & ZDMA_CTRL2_EN) == 0U;
+    return (g_dma->ZDMA_CH_CTRL2 & ZDMA_CTRL2_EN) == 0U;
 }
 
 static bool fpga_dma_init(void) {
@@ -2548,7 +2500,19 @@ static bool fpga_dual_weight_transfer(const fpga_tile_job_t & job, const fpga_dm
     if (odd_bytes > 0U) {
         const long long w0 = now_us();
         ch1_ok             = fpga_dma1_wait(tag, (uint32_t) odd_bytes);
-        g_dual_ch1_tail_us += now_us() - w0;
+        const long long tail_us = now_us() - w0;
+        g_dual_ch1_tail_us += tail_us;
+        if (ch1_ok && g_token_timing.active) {
+            // Channel 1 runs beside channel 0, so only its tail adds time.
+            fpga_zdma_split_t & split = g_zdma_split[segs[0].split_type];
+            ++split.desc;
+            split.bytes += (long long) odd_bytes;
+            split.wait_us += tail_us;
+            ++g_token_timing.zdma_descriptors;
+            ++g_token_timing.zdma_other_descriptors;
+            g_token_timing.zdma_bytes += odd_bytes;
+            g_token_timing.zdma_elapsed_us += tail_us;
+        }
     }
     if (!ch0_ok || !ch1_ok) {
         return false;
@@ -3125,45 +3089,10 @@ static void fpga_dma_chain_self_test(void) {
 
 // ===== 7. Activation quantization =====
 
-static inline float fp16_to_fp32(uint16_t h) {
-    const uint32_t s = (uint32_t) ((h >> 15) & 1U);
-    const uint32_t e = (uint32_t) ((h >> 10) & 0x1FU);
-    const uint32_t m = (uint32_t) (h & 0x03FFU);
-    uint32_t       b;
-
-    if (e == 0U) {
-        if (m == 0U) {
-            b = s << 31;
-        } else {
-            uint32_t mant = m;
-            uint32_t exp  = 113U;
-            while ((mant & 0x0400U) == 0U) {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x03FFU;
-            b = (s << 31) | (exp << 23) | (mant << 13);
-        }
-    } else if (e == 31U) {
-        b = (s << 31) | 0x7F800000U | (m << 13);
-    } else {
-        b = (s << 31) | ((e + 112U) << 23) | (m << 13);
-    }
-
-    union {
-        uint32_t i;
-        float    f;
-    } u;
-
-    u.i = b;
-    return u.f;
-}
-
 static bool quantize_activation_vector_to(const struct ggml_tensor *      src1,
                                           int64_t                         m,
                                           int64_t                         k,
                                           block_q8_0_t *                  out,
-                                          float *                         stored_scales,
                                           fpga_activation_quant_stats_t * stats,
                                           const char *                    consumer_tensor_name,
                                           int                             consumer_layer_id,
@@ -3249,11 +3178,6 @@ static bool quantize_activation_vector_to(const struct ggml_tensor *      src1,
     }
 
     quantize_row_q8_0((const float *) base, out, k);
-    if (stored_scales) {
-        for (int64_t ib = 0; ib < nb; ++ib) {
-            stored_scales[(size_t) ib] = fp16_to_fp32(out[(size_t) ib].d);
-        }
-    }
     return true;
 }
 
@@ -3261,8 +3185,6 @@ static bool ensure_quantized_activation_matrix(const struct ggml_tensor *  src1,
                                                int64_t                     m,
                                                int64_t                     k,
                                                std::vector<block_q8_0_t> & act_blocks_all,
-                                               std::vector<float> &        act_scales,
-                                               bool                        store_act_scales,
                                                const char *                tensor_name,
                                                int                         layer_id) {
     const int64_t nb = k / VPU_QK8_0;
@@ -3273,22 +3195,16 @@ static bool ensure_quantized_activation_matrix(const struct ggml_tensor *  src1,
     }
     const size_t total_blocks = (size_t) m * (size_t) nb;
     act_blocks_all.resize(total_blocks);
-    if (store_act_scales) {
-        act_scales.resize(total_blocks);
-    } else {
-        act_scales.clear();
-    }
     fpga_activation_quant_stats_t stats = {};
     stats.first_overflow_col            = -1;
     stats.first_overflow_block          = -1;
     for (int64_t col = 0; col < m; ++col) {
-        block_q8_0_t * col_blocks    = &act_blocks_all[(size_t) col * (size_t) nb];
-        int64_t        bad_block     = -1;
-        int            bad_lane      = -1;
-        float          bad_value     = 0.0f;
-        float *        stored_scales = store_act_scales ? &act_scales[(size_t) col * (size_t) nb] : nullptr;
-        if (!quantize_activation_vector_to(src1, col, k, col_blocks, stored_scales, &stats, tensor_name, layer_id,
-                                           &bad_block, &bad_lane, &bad_value)) {
+        block_q8_0_t * col_blocks = &act_blocks_all[(size_t) col * (size_t) nb];
+        int64_t        bad_block  = -1;
+        int            bad_lane   = -1;
+        float          bad_value  = 0.0f;
+        if (!quantize_activation_vector_to(src1, col, k, col_blocks, &stats, tensor_name, layer_id, &bad_block,
+                                           &bad_lane, &bad_value)) {
             LOGE(
                 "ACTIVATION_NONFINITE tensor=%s layer=%d col=%lld block=%lld lane=%d value=%.9g; refusing to quantize "
                 "invalid F32 activation",
@@ -3387,26 +3303,6 @@ static const block_q8_0_t * weight_block_from_base(const struct ggml_tensor * sr
     return (const block_q8_0_t *) row_base + block;
 }
 
-// Copies a prevalidated pair range from cached_words with 64-bit stores.
-static bool fpga_copy_weight_pair_range(const fpga_p2_pack_worker_task_t & task, size_t * written) {
-    if (!task.cached_words || !task.dst_words || !written || task.rows <= 0 ||
-        task.group_blocks <= 0 || task.group_blocks > INT_MAX / VPU_BLOCK_BEATS ||
-        task.group_beats != task.group_blocks * VPU_BLOCK_BEATS ||
-        task.pair_begin > task.pair_end || task.pair_end > ((size_t) task.rows + 1U) / 2U ||
-        ((uintptr_t) task.dst_words & 7U)) return false;
-    const size_t words_per_pair = (size_t) task.group_beats * 8U;
-    if (task.pair_end > SIZE_MAX / words_per_pair) return false;
-    const size_t begin          = task.pair_begin * words_per_pair;
-    const size_t end            = task.pair_end * words_per_pair;
-    for (size_t i = begin; i < end; i += 2) {
-        uint64_t value;
-        memcpy(&value, task.cached_words + i, sizeof(value));
-        *reinterpret_cast<volatile uint64_t *>(task.dst_words + i) = value;
-    }
-    *written = end - begin;
-    return true;
-}
-
 static void * fpga_p2_pack_worker_main(void * arg) {
     auto & w = *static_cast<fpga_p2_pack_worker_state_t *>(arg);
     for (;;) {
@@ -3445,8 +3341,6 @@ static void * fpga_p2_pack_worker_main(void * arg) {
                 task.dst_words, task.scale_words, task.src0, task.weight_data_base, task.activation_data_base,
                 task.row0, task.k_block0, task.rows, task.group_blocks, task.group_beats, task.pair_begin,
                 task.pair_end, true, &written_words, &written_scale_entries);
-        } else if (task.cached_words) {
-            range_success = fpga_copy_weight_pair_range(task, &written_words);
         } else {
             range_success = fpga_pack_direct_weight_pair_range(
                 task.dst_words, task.src0, task.weight_data_base, task.row0, task.k_block0, task.rows,
@@ -6864,7 +6758,6 @@ static inline void p2_cycle_mark(int phase, long long * last) {
 static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *        src0,
                                                     const struct ggml_tensor *        dst,
                                                     const std::vector<block_q8_0_t> & act_blocks_all,
-                                                    const std::vector<float> &        act_scales,
                                                     fpga_stage_totals_t *             totals,
                                                     const char *                      tensor_name,
                                                     int                               layer_id,
@@ -6873,8 +6766,6 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                                                     int64_t                           m,
                                                     int64_t                           nb,
                                                     std::vector<float> &              accum) {
-    (void) act_scales;
-    (void) nb;
     fpga_p2_residency_build_tensor(src0, n, nb);
 
     uint32_t        tile_id           = 0;
@@ -7340,15 +7231,13 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip(const struct ggml_tensor * src0,
     const int64_t nb = k / VPU_QK8_0;
 
     std::vector<block_q8_0_t> & act_blocks_all = g_scratch.act_blocks_all;
-    std::vector<float> &        act_scales     = g_scratch.act_scales;
     std::vector<float> &        accum          = g_scratch.accum;
 
     // P2 production requires ping-pong.
     const bool use_pl_scale_path = g_spu_q8_scale_stream_supported;
 
     const long long quant0 = now_us();
-    if (!ensure_quantized_activation_matrix(src1, m, k, act_blocks_all, act_scales, !use_pl_scale_path, tensor_name,
-                                            layer_id)) {
+    if (!ensure_quantized_activation_matrix(src1, m, k, act_blocks_all, tensor_name, layer_id)) {
         return false;
     }
     if (totals) {
@@ -7368,8 +7257,8 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip(const struct ggml_tensor * src0,
             LOGE("ordinary P2 requires admitted ping-pong scheduling; no serialized fallback");
             return false;
         }
-        return fpga_hw_q8_0_matmul_dma_to_ip_pipelined(src0, dst, act_blocks_all, act_scales, totals,
-                                                       tensor_name, layer_id, k, n, m, nb, accum);
+        return fpga_hw_q8_0_matmul_dma_to_ip_pipelined(src0, dst, act_blocks_all, totals, tensor_name,
+                                                       layer_id, k, n, m, nb, accum);
     }
 
     LOGE("P2 scale stream is unavailable; refusing raw execution");
@@ -7752,7 +7641,7 @@ static void fpga_bandwidth_start(void) {
     std::string apm_dev, apm_name;
     size_t      apm_bytes = 0;
     const bool  apm_found = find_uio_device_by_addr(0xFD0B0000ULL, "axi-pmon", &apm_dev, &apm_bytes, &apm_name);
-    fpga_bw_start(apm_found ? apm_dev.c_str() : nullptr, apm_bytes);
+    fpga_bw_start(apm_found ? apm_dev.c_str() : nullptr, apm_bytes, g_dual_weight_enabled ? 2 : 1);
 
     static constexpr int REPS  = 64;
     const size_t         bytes = std::min<size_t>(g_zdma_max_transfer_bytes, P2_PIPELINE_WEIGHT_SLOT_BYTES);
@@ -8938,8 +8827,6 @@ int fpga_init(void) {
     g_pack_detail_snapshot.fill(0);
     g_pack_detail_decode.fill(0);
 
-    const bool p2_weight_residency_env_requested = true;
-    g_p2_weight_residency_env_requested = p2_weight_residency_env_requested;
     // Board-qualified production policy: P2 residency is always requested.
     g_p2_weight_residency_requested = true;
     g_p2_weight_residency_enabled   = false;
@@ -8974,7 +8861,6 @@ int fpga_init(void) {
     g_p2_residency_probe_exhausted = 0;
     g_p2_residency_host_metadata_hits = 0;
     g_p2_residency_host_metadata_invalidations = 0;
-    g_p2_residency_volatile_ddr_reads = 0;
     g_p2_residency_build_us = 0;
     g_p2_residency_select_us = 0;
     g_p2_residency_metadata_validate_us = 0;
@@ -8982,14 +8868,12 @@ int fpga_init(void) {
     g_p2_residency_direct_weight_pack_us = 0;
     g_p2_residency_direct_weight_pack_bytes = 0;
     g_p2_residency_avoided_cpu_pack_bytes = 0;
-    g_p2_residency_avoided_ddr_to_ip_bytes = 0;
     if (g_p2_weight_residency_requested) {
         if (++g_p2_weight_residency_epoch == 0U) {
             fpga_fatal("P2 residency epoch exhausted; refusing identity reuse");
         }
     }
     fpga_log_set_flush_every(g_log_flush_every);
-    fpga_p2_init_breadcrumb("phase=mapping begin");
     if (!configure_ddr_mapping_policy()) {
         fpga_fatal("DDR cache/mapping policy is invalid; refusing FPGA initialization");
     }
@@ -9002,14 +8886,11 @@ int fpga_init(void) {
             "No ZDMA initialization or data-plane transfer was issued",
             fpga_mapping_kind_name(g_ddr_mapping_kind));
     }
-    fpga_p2_init_breadcrumb("phase=mapping pass my_ip_source=%s my_ip_size=0x%zx", g_vpu_map_source.c_str(),
-                            g_vpu_map_size);
 #if defined(__aarch64__)
     if ((reinterpret_cast<uintptr_t>(ddr_ptr(SPU_OUT_BASE, 16U)) & 15U) != 0U) {
         fpga_fatal("P2 result ldp requires 16-byte aligned SPU_OUT mapping");
     }
 #endif
-    fpga_p2_init_breadcrumb("phase=zdma_init begin");
     if (g_p2_init_requested && !p2_zdma_preinit_passive_gate()) {
         fpga_fatal(
             "P2 pre-init ZDMA ownership gate failed; CTRL2.EN was set or passive registers were unavailable. No ZDMA "
@@ -9019,7 +8900,6 @@ int fpga_init(void) {
     if (!fpga_dma_init()) {
         fpga_fatal("ZDMA init failed; refusing CPU fallback");
     }
-    fpga_p2_init_breadcrumb("phase=zdma_init pass");
 #if defined(__aarch64__)
     {
         const size_t probe_bytes = P2_PIPELINE_WEIGHT_SLOT_BYTES;
@@ -9040,7 +8920,6 @@ int fpga_init(void) {
     g_fpga_start_us                  = now_us();
     g_cleanup_done                   = false;
 
-    fpga_p2_init_breadcrumb("phase=identity_reads begin");
     const uint32_t limits     = vpu_rd32(REG_LIMITS);
     const uint32_t caps       = vpu_rd32(REG_CAPS);
     const uint32_t spu_caps   = vpu_rd32(REG_SPU_CAPS);
@@ -9060,11 +8939,6 @@ int fpga_init(void) {
     }
     g_spu_stream_status       = vpu_rd32(REG_SPU_STREAM_STATUS);
     g_spu_word_capacity       = (spu_caps >> 16) & 0xFFFFU;
-    fpga_p2_init_breadcrumb(
-        "phase=identity_reads pass limits=0x%08x caps=0x%08x spu_caps=0x%08x protocol=0x%08x bitstream_id=0x%08x "
-        "p2_abi=0x%08x stream_status=0x%08x",
-        limits, caps, spu_caps, g_stream_protocol_version, g_bitstream_id, g_p2_stream_abi_signature,
-        g_spu_stream_status);
     fpga_env_info_log();
     fpga_spu_ops_init(spu_caps);
     const int limit_rows  = (int) (limits & 0xFFFFU);
@@ -9139,16 +9013,6 @@ int fpga_init(void) {
         ((spu_caps & SPU_CAP_VPU_RAW_STREAM) != 0U) && ((spu_caps & SPU_CAP_VPU_Q8_SCALE_STREAM) != 0U) &&
         p2_admission_compatible && pl_scale_requested;
     if (!g_spu_q8_scale_stream_supported || !g_vpu_pingpong_supported) {
-        fpga_fatal("P3 split-scale requires admitted SPU scale stream and ping-pong banks");
-    }
-    fpga_spu_mmio_bench();
-    fpga_p3_scratch_mmio_self_test();
-    fpga_dma_chain_self_test();
-
-    // P2 requires the admitted descriptor/bank scheduler.
-    g_pingpong_scheduler_enabled = g_p2_init_requested && g_vpu_pingpong_supported && g_vpu_descriptor_supported &&
-                                   fpga_identity_compatible && p2_admission_compatible;
-    if (pl_scale_requested && !g_spu_q8_scale_stream_supported) {
         fpga_fatal(
             "Required P2 admission or stream/descriptors/protocol are incompatible: "
             "caps=0x%08x spu_caps=0x%08x protocol=0x%08x required_protocol=%u p2_abi=0x%08x required_p2_abi=0x%08x "
@@ -9159,6 +9023,13 @@ int fpga_init(void) {
             P2_REQUIRED_SPU_WORD_CAPACITY, vpu_p2_two_row_transport_cap ? 1 : 0,
             spu_q8_scale_pair_stream_cap ? 1 : 0, p2_two_row_transport_compatible ? 1 : 0);
     }
+    fpga_spu_mmio_bench();
+    fpga_p3_scratch_mmio_self_test();
+    fpga_dma_chain_self_test();
+
+    // P2 requires the admitted descriptor/bank scheduler.
+    g_pingpong_scheduler_enabled = g_p2_init_requested && g_vpu_pingpong_supported && g_vpu_descriptor_supported &&
+                                   fpga_identity_compatible && p2_admission_compatible;
     if (g_p2_weight_residency_requested) {
         const size_t expected_map = (size_t) WEIGHT_CACHE_BASE +
                                     (size_t) g_p2_weight_residency_budget_mb * 1024U * 1024U;
@@ -9177,13 +9048,6 @@ int fpga_init(void) {
         }
         g_p2_weight_residency_enabled = true;
     }
-    fpga_p2_init_breadcrumb(
-        "phase=admission pass p2_abi_ok=%d quiescent=%d capacity_ok=%d vpu_two_row_transport_cap=%d "
-        "spu_q8_scale_pair_stream_cap=%d two_row_transport_ok=%d stream_supported=%d",
-                            p2_abi_compatible ? 1 : 0, spu_stream_quiescent ? 1 : 0,
-                            spu_word_capacity_compatible ? 1 : 0, vpu_p2_two_row_transport_cap ? 1 : 0,
-                            spu_q8_scale_pair_stream_cap ? 1 : 0, p2_two_row_transport_compatible ? 1 : 0,
-                            g_spu_q8_scale_stream_supported ? 1 : 0);
     if (g_p2_init_requested && !g_pingpong_scheduler_enabled) {
         fpga_fatal(
             "P2 default ping-pong scheduler requires compatible bank/descriptor/identity/stream admission; "
@@ -9235,7 +9099,6 @@ int fpga_init(void) {
     fpga_dual_weight_capture_base();
     fpga_early_load_init();
     // The first bounded P2 tile owns all VPU-to-SPU data-plane traffic.
-    fpga_p2_init_breadcrumb("phase=data_plane_selftests skipped reason=p2_passive_init");
 
     // Helpers start after all checks pass; a creation failure unmaps and aborts.
     if (!fpga_p2_pack_worker_start()) {
@@ -9267,8 +9130,6 @@ int fpga_init(void) {
     g_p2_pack_dma_pipeline_enabled = true;
 
     g_fpga_init_complete = true;
-    fpga_p2_init_breadcrumb("phase=ready route=%s init_data_plane=none pack_workers_active=%d",
-                            g_pingpong_scheduler_enabled ? "p2_pingpong" : "unavailable", g_p2_pack_workers_active);
     pthread_mutex_unlock(&g_mutex);
     return 0;
 }
@@ -9495,7 +9356,7 @@ void fpga_cleanup(void) {
                             fpga_pack_detail_record(g_pack_detail_decode));
     fpga_log_pack_breakdown("process_total_including_startup", -1, -1,
                             fpga_pack_detail_record(g_pack_detail));
-    if (fpga_p2_residency_has_reportable_activity()) {
+    if (g_p2_weight_residency_requested) {
         fpga_log_line(true, "P2 RESIDENCY SUMMARY", true,
             "scope=decode_total builds=%lld build_us_including_failed_attempts=%lld",
             g_p2_residency_decode_builds, g_p2_residency_decode_build_us);
@@ -9505,14 +9366,14 @@ void fpga_cleanup(void) {
         "  Số slot = %zu/%zu | Số bucket chỉ mục = %zu | Số lần dò tối đa = %zu\n"
         "Tra cứu\n"
         "  Số lần dò = %lld | Số lần hết lượt dò và chuyển sang staging trực tiếp = %lld | Số lần trúng = %lld | Số lần trượt = %lld\n"
-        "  Số lần trúng metadata trên host = %lld | Số lần vô hiệu hóa metadata trên host = %lld | Số lần đọc DDR volatile = %lld\n"
+        "  Số lần trúng metadata trên host = %lld | Số lần vô hiệu hóa metadata trên host = %lld\n"
         "Thời gian\n"
         "  Thời gian xây dựng(us) = %lld | Thời gian lựa chọn(us) = %lld | Thời gian kiểm tra metadata(us) = %lld\n"
         "  Thời gian xử lý tham số thường trú(us) = %lld | Thời gian đóng gói weight trực tiếp(us) = %lld\n"
         "  Số byte đóng gói weight trực tiếp = %llu | Tốc độ đóng gói weight trực tiếp suy ra(GB/s) = %.3f\n"
         "  Đóng gói trực tiếp có bao gồm scale hợp nhất = 1\n"
         "Dữ liệu tránh xử lý\n"
-        "  Số byte tránh phải đóng gói trên CPU = %lld | Số byte tránh phải truyền từ DDR đến IP = %lld\n"
+        "  Số byte tránh phải đóng gói trên CPU = %lld\n"
         "Nguyên nhân trượt\n"
         "  Số lần trượt do căn chỉnh = %lld | Số lần trượt do kích thước = %lld | Số lần trượt do xung đột = %lld\n"
         "  Số lần trượt do đánh dấu không hợp lệ = %lld | Số lần trượt do dữ liệu cũ = %lld | Số lần trượt do không khớp = %lld\n"
@@ -9525,11 +9386,10 @@ void fpga_cleanup(void) {
             g_p2_resident_tiles.size(), g_p2_residency_index.size(), P2_WEIGHT_RESIDENCY_INDEX_MAX_PROBES,
             g_p2_residency_probe_count, g_p2_residency_probe_exhausted, g_p2_residency_hits, g_p2_residency_misses,
             g_p2_residency_host_metadata_hits, g_p2_residency_host_metadata_invalidations,
-            g_p2_residency_volatile_ddr_reads, g_p2_residency_build_us, g_p2_residency_select_us,
+            g_p2_residency_build_us, g_p2_residency_select_us,
             g_p2_residency_metadata_validate_us, g_p2_residency_resident_param_us,
             g_p2_residency_direct_weight_pack_us, (unsigned long long) g_p2_residency_direct_weight_pack_bytes,
             p2_direct_weight_pack_gb_s, g_p2_residency_avoided_cpu_pack_bytes,
-            g_p2_residency_avoided_ddr_to_ip_bytes,
             g_p2_residency_miss_alignment, g_p2_residency_miss_shape, g_p2_residency_miss_collision,
             g_p2_residency_miss_poison, g_p2_residency_miss_stale, g_p2_residency_miss_mismatch,
             g_p2_residency_miss_capacity, g_p2_residency_miss_quiescence, g_p2_residency_miss_range,
@@ -9572,12 +9432,6 @@ void fpga_cleanup(void) {
     fpga_bw_finish();
     fflush(fpga_log_fp());
     pthread_mutex_unlock(&g_mutex);
-}
-
-void fpga_set_context(int layer_id, int seq_pos, int is_attn) {
-    g_current_layer_id = layer_id;
-    g_current_seq_pos  = seq_pos;
-    g_is_attention_op  = is_attn;
 }
 
 extern "C" int fpga_get_sequence_position(void) {
@@ -9627,13 +9481,6 @@ extern "C" void fpga_advance_sequence_position(int n_tokens) {
     g_vocab_tail_start_us = 0;
     pthread_mutex_unlock(&g_mutex);
     g_current_seq_pos += n_tokens;
-}
-
-extern "C" int fpga_try_matmul(const struct ggml_tensor * src0,
-                               const struct ggml_tensor * src1,
-                               const struct ggml_tensor * dst,
-                               int                        ith) {
-    return fpga_try_matmul_extended(src0, src1, dst, ith, 0, g_current_seq_pos, 0);
 }
 
 static bool should_bypass_vocab_projection_to_cpu(const char * tensor_name, int64_t k, int64_t n, int64_t m) {
@@ -9751,8 +9598,6 @@ extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,
     g_fpga_vpu_runs += totals.vpu_runs;
     g_weight_cache_misses += totals.weight_cache_misses;
     fpga_token_timing_accumulate(totals, t1 - t0, tensor_name);
-    (void) g_current_layer_id;
-    (void) g_is_attention_op;
     pthread_mutex_unlock(&g_mutex);
     return FPGA_MATMUL_FPGA_DST;
 }
@@ -9774,28 +9619,6 @@ static fpga_pack_breakdown_log_t fpga_pack_detail_record(
             d[PACK_HELPER], d[PACK_SERIAL_JOBS], d[PACK_PARALLEL_JOBS], d[PACK_RESERVE_LOCK],
             d[PACK_RESERVE_BODY], d[PACK_RESERVE_UNLOCK], d[PACK_SUBMIT_LOCK], d[PACK_SUBMIT_BODY],
             d[PACK_SUBMIT_SIGNAL], d[PACK_SUBMIT_UNLOCK]};
-}
-
-static bool fpga_p2_residency_has_reportable_activity() {
-    const bool counter_activity =
-        g_p2_resident_tile_count != 0U || g_p2_residency_next_slot != 0U ||
-        g_p2_residency_next_off != WEIGHT_CACHE_BASE || g_p2_residency_builds != 0 ||
-        g_p2_residency_hits != 0 || g_p2_residency_misses != 0 || g_p2_residency_build_failures != 0 ||
-        g_p2_residency_logical_bytes != 0 || g_p2_residency_miss_alignment != 0 ||
-        g_p2_residency_miss_shape != 0 || g_p2_residency_miss_collision != 0 ||
-        g_p2_residency_miss_poison != 0 || g_p2_residency_miss_stale != 0 ||
-        g_p2_residency_miss_mismatch != 0 || g_p2_residency_miss_capacity != 0 ||
-        g_p2_residency_miss_quiescence != 0 || g_p2_residency_miss_range != 0 ||
-        g_p2_residency_miss_verify != 0 || g_p2_residency_probe_count != 0 ||
-        g_p2_residency_probe_exhausted != 0 || g_p2_residency_host_metadata_hits != 0 ||
-        g_p2_residency_host_metadata_invalidations != 0 || g_p2_residency_volatile_ddr_reads != 0 ||
-        g_p2_residency_build_us != 0 || g_p2_residency_select_us != 0 ||
-        g_p2_residency_metadata_validate_us != 0 || g_p2_residency_resident_param_us != 0 ||
-        g_p2_residency_direct_weight_pack_us != 0 || g_p2_residency_direct_weight_pack_bytes != 0U ||
-        g_p2_residency_avoided_cpu_pack_bytes != 0 || g_p2_residency_avoided_ddr_to_ip_bytes != 0;
-
-    return g_p2_weight_residency_env_requested || g_p2_weight_residency_enabled ||
-           g_p2_resident_tile_count != 0U || counter_activity;
 }
 
 static fpga_bottleneck_category_t fpga_bottleneck_category(const char * tensor_name) {

@@ -1,6 +1,5 @@
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
-//#define USE_FPGA 1 
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "traits.h"
@@ -2940,8 +2939,10 @@ struct ggml_cplan ggml_graph_plan(
 //   FPGA_OP_PROFILE=1: thread 0 adds each node's wall time (compute + the barrier after it) to a
 //                      bucket per op name, decode graphs only; fpga_cleanup() prints the buckets.
 //   FPGA_OP_DUMP=N:    at decode graph N (0-based), writes src0/src1/src2/dst of RMS_NORM, MUL after
-//                      RMS_NORM, ROPE, SOFT_MAX and GLU nodes to FPGA_OP_DUMP_DIR. The dump graph is
-//                      not added to the profile.
+//                      RMS_NORM, ROPE, SOFT_MAX and GLU nodes to FPGA_OP_DUMP_DIR. A RMS_NORM + MUL
+//                      pair that the SPU computes as one is dumped once, under the RMS_NORM's name, with
+//                      the MUL's weight as src1 and the MUL's result as dst. The dump graph is not
+//                      added to the profile.
 // A decode graph is one whose first RMS_NORM node has src[0]->ne[1] == 1.
 #define FPGA_OP_DUMP_DIR "/tmp/fpga_op_dump"
 
@@ -3085,7 +3086,9 @@ static void fpga_op_dump_tensor(FILE * txt, const char * role, const struct ggml
 }
 
 // Thread 0, before the node runs and while every other thread waits: header and inputs.
-static void fpga_op_dump_srcs(const struct ggml_tensor * node, int node_n) {
+// fused_mul is the MUL that the SPU computes together with this RMS_NORM, or NULL. The RMS_NORM result
+// then never reaches memory: src1 is the MUL's weight and dst (written later) is the MUL's result.
+static void fpga_op_dump_srcs(const struct ggml_tensor * node, int node_n, const struct ggml_tensor * fused_mul) {
     g_fpga_op_dump_prefix[0] = '\0';
     if (!g_fpga_op_dump_dir_ok) {
         return;
@@ -3118,6 +3121,10 @@ static void fpga_op_dump_srcs(const struct ggml_tensor * node, int node_n) {
         fprintf(txt, "%s0x%08x", i > 0 ? "," : "", (uint32_t) node->op_params[i]);
     }
     fputc('\n', txt);
+    if (fused_mul != NULL) {
+        fprintf(txt, "fused_mul=%s\n", fused_mul->name);
+        fpga_op_dump_tensor(txt, "src1", fused_mul->src[0] == node ? fused_mul->src[1] : fused_mul->src[0]);
+    }
     static const char * const roles[3] = { "src0", "src1", "src2" };
     for (int s = 0; s < 3; ++s) {
         if (node->src[s] != NULL) {
@@ -3144,12 +3151,14 @@ static void fpga_op_dump_dst(const struct ggml_tensor * node) {
 }
 
 // Thread 0, after the barrier that follows the node.
-static void fpga_op_after_node(const struct ggml_tensor * node, bool profile, int64_t t0, bool dump) {
+// result is the tensor that holds the output: node itself, or the MUL fused into this RMS_NORM.
+static void fpga_op_after_node(const struct ggml_tensor * node, const struct ggml_tensor * result, bool profile,
+                               int64_t t0, bool dump) {
     if (profile) {
         fpga_op_profile_add(node, fpga_op_now_ns() - t0);
     }
     if (dump) {
-        fpga_op_dump_dst(node);
+        fpga_op_dump_dst(result);
     }
 }
 #endif
@@ -3180,6 +3189,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     bool                       fpga_op_obs       = false;
     bool                       fpga_op_node_dump = false;
     bool                       fpga_op_tail_dump = false;
+    const struct ggml_tensor * fpga_op_tail_dst  = NULL;   // tensor with its result
     const struct ggml_tensor * fpga_op_tail      = NULL;   // last node, handled after the final barrier
     int64_t                    fpga_op_graph_t0  = 0;
     int64_t                    fpga_op_node_t0   = 0;
@@ -3218,7 +3228,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             fpga_op_node_dump = fpga_op_dump && fpga_op_dump_wanted(node);
             if (fpga_op_node_dump) {
                 if (state->ith == 0) {
-                    fpga_op_dump_srcs(node, node_n);
+                    fpga_op_dump_srcs(node, node_n, fpga_spu_cls == 2 ? cgraph->nodes[node_n + 1] : NULL);
                 }
                 ggml_barrier(state->threadpool);
             }
@@ -3275,7 +3285,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             }
             if (fpga_op_obs) {
                 if (state->ith == 0) {
-                    fpga_op_after_node(node, fpga_op_profile, fpga_op_node_t0, fpga_op_node_dump);
+                    // node_n already points at the MUL when it was fused into this node.
+                    fpga_op_after_node(node, cgraph->nodes[node_n], fpga_op_profile, fpga_op_node_t0,
+                                       fpga_op_node_dump);
                 }
                 if (fpga_op_node_dump) {
                     ggml_barrier(state->threadpool);
@@ -3286,6 +3298,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             fpga_spu_tail_n   = node_n - (fpga_spu_cls == 2 ? 1 : 0);
             if (fpga_op_obs) {
                 fpga_op_tail      = node;
+                fpga_op_tail_dst  = cgraph->nodes[node_n];
                 fpga_op_tail_dump = fpga_op_node_dump;
             }
 #endif
@@ -3303,7 +3316,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #ifdef USE_FPGA
     if (fpga_op_decode && state->ith == 0) {
         if (fpga_op_tail != NULL) {
-            fpga_op_after_node(fpga_op_tail, fpga_op_profile, fpga_op_node_t0, fpga_op_tail_dump);
+            fpga_op_after_node(fpga_op_tail, fpga_op_tail_dst, fpga_op_profile, fpga_op_node_t0,
+                               fpga_op_tail_dump);
         }
         if (fpga_op_profile) {
             g_fpga_op_profile_graphs++;
