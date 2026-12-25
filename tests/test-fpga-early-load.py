@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """TASK R early load: runs the production tile loop, early-load block, submit, drain and result reads against
 emulated ZDMA channels 0/1/2 and an IP that computes every row from the WEIGHT, ACT, PARAM and scratch bytes it
-holds. With FPGA_EARLY_LOAD=0 the register and DMA trace is compared access by access with 7e1d2db."""
+holds. With FPGA_EARLY_LOAD=0 the register and DMA trace is compared access by access with 7e1d2db. Chains of
+matmuls with resident tiles check the preload of the next matmul's first tile (FPGA_NEXT_LOAD)."""
 
 import os
 from pathlib import Path
@@ -50,6 +51,10 @@ assert cleanup.index("fpga_p2_pack_worker_stop()") < cleanup.index("fpga_early_l
     cleanup.index("// Dual weight port: drain channel 1") < cleanup.index("munmap(g_vpu_map_base"), "cleanup order"
 assert cleanup.index("fpga_ip_timer_log();") < cleanup.index('fpga_early_log("EARLY_LOAD_TOTAL"')
 assert '"FPGA_EARLY_LOAD"' in definition("static void fpga_report_ignored_env()", SOURCE)
+assert '"FPGA_NEXT_LOAD"' in definition("static void fpga_report_ignored_env()", SOURCE)
+NODE_LOOP = (ROOT / "ggml/src/ggml-cpu/ggml-cpu.c").read_text(encoding="utf-8")
+assert ("if (state->ith == 0 && node->op == GGML_OP_MUL_MAT) {\n"
+        "            fpga_hint_next_matmul(cgraph, node_n);") in NODE_LOOP, "thread 0 hints before each MUL_MAT"
 assert 'fpga_early_log("EARLY_LOAD"' in definition("static bool fpga_token_timing_emit(int next_graph_seq,", SOURCE)
 assert "g_early_graph = {};" in definition("static void fpga_token_timing_reset(void)", SOURCE)
 early_block = between(EARLY_BEGIN, EARLY_END, SOURCE)
@@ -72,12 +77,14 @@ PRELUDE = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "ggml.h"
+#include "ggml-impl.h"  // the real ggml_cgraph, before the system calls are replaced below
 #include "quants.h"
 
 // A register with side effects: the emulated channels see every access.
@@ -159,6 +166,15 @@ static std::vector<std::string> g_trace;
 static bool g_tracing = false;
 
 struct xfer_t { uint64_t src, dst; uint32_t bytes; };
+static constexpr uint32_t RES_DDR_OFF = 0x400000U;  // resident tiles of the emulation: from here to the end of DDR
+static std::vector<xfer_t> g_moves;                 // DMA moves since g_log_moves was set
+static bool g_log_moves = false;
+// The end of a hooked WEIGHT load, and the START that follows it.
+static long long g_load_done_ns = -1, g_max_start_delay_ns = 0, g_late_at_load = 0;
+static bool g_post_read = true;       // REG_BANK was read back after that load
+static int  g_timed_starts = 0;       // early STARTs of loads X finished in
+static std::string g_next_fault;      // armed when the load of the next matmul's first tile starts
+static bool g_corrupt_col_beats = false;
 struct chan_t {
     bool busy = false, weight = false;
     long long deadline = 0;
@@ -310,6 +326,7 @@ static void ch_finish(int ch) {
     if (ch == 2) g_no_pl_write = false;  // H6 window closed: X is in DDR
     r.ZDMA_CH_ISR.v |= 0x400U;
     r.ZDMA_CH_CTRL2.v = 0U;
+    if (c.weight && g_prefetch_load && !weight_load_busy()) g_load_done_ns = g_ns;
 }
 static void advance() {
     g_ns += 100;
@@ -344,6 +361,7 @@ static void ch_start(int ch) {
     for (const xfer_t & x : c.moves) {
         const uint8_t * src = is_ddr(x.src) ? ddr_bus(x.src, x.bytes) : vpu_bus(x.src, x.bytes);
         c.snap.emplace_back(src, src + x.bytes);
+        if (g_log_moves) g_moves.push_back(x);
         if (ch == 2) {
             // channel 2 only copies SPU_OUT to one of the two early result slots
             assert(x.src == LMM_BASE_PHYS + SPU_OUT_BASE && x.bytes <= 0x1000U);
@@ -357,9 +375,15 @@ static void ch_start(int ch) {
         }
     }
     if (ch == 1) {  // a WEIGHT load starts (channel 1 goes first)
-        const uint32_t slot = (uint32_t) ((c.moves[0].src - DDR_BASE_PHYS - WEIGHT_BASE) / P2_PIPELINE_WEIGHT_SLOT_BYTES);
-        assert((vreg(REG_BANK) & 1U) == (slot & 1U));  // bank of the tile being loaded
-        g_prefetch_load = g_bank_event == 2;           // H1: REG_BANK written and read back
+        const uint64_t off = c.moves[0].src - DDR_BASE_PHYS;
+        const bool hooked = g_bank_event == 2;         // H1: REG_BANK written and read back
+        if (off >= RES_DDR_OFF) {  // resident source: a hooked load fills the bank the IP was not started in last
+            if (hooked) assert((vreg(REG_BANK) & 1U) == (uint32_t) (1 - g_ip.bank));
+        } else {
+            const uint32_t slot = (uint32_t) ((off - WEIGHT_BASE) / P2_PIPELINE_WEIGHT_SLOT_BYTES);
+            assert((vreg(REG_BANK) & 1U) == (slot & 1U));  // bank of the tile being loaded
+        }
+        g_prefetch_load = hooked;
         if (g_prefetch_load) {
             ++g_prefetch_loads;
             if (g_early_on) g_no_pl_write = true;      // H6 window opens
@@ -424,6 +448,10 @@ static inline uint32_t vpu_rd32(uint32_t off) {
         v = P3_STATUS_SPLIT_ENABLE | (g_ip.running ? P3_STATUS_LOCK_VALID : 0U);
     } else if (off == REG_BANK) {
         if (g_bank_event == 1) g_bank_event = 2;
+    } else if (off == REG_COL_BEATS && g_corrupt_col_beats) {
+        g_corrupt_col_beats = false;
+        fault_now();
+        v ^= 1U;
     }
     if (g_count_reads) {
         ++g_load_reads;
@@ -491,7 +519,30 @@ static bool parse_uio_map_offset(const std::string & uio, uint64_t * off) { asse
 STUBS = r'''
 static fpga_token_timing_t g_token_timing = {};
 static std::array<fpga_zdma_split_t, 5> g_zdma_split = {};
-static bool fpga_p2_residency_job_still_valid(const fpga_tile_job_t &) { return true; }
+// Fake residency: the tiles a test registers.
+static std::array<fpga_p2_resident_tile_t, 128> g_p2_resident_tiles = {};
+static size_t   g_res_count = 0;
+static uint32_t g_res_next_off = RES_DDR_OFF;
+static bool     g_p2_weight_residency_enabled = true;
+static const struct ggml_tensor * g_res_bad = nullptr;  // lookups of this tensor report broken metadata
+static uint32_t fpga_p2_residency_lookup(const struct ggml_tensor * src0, int64_t row0, int rows, int64_t k0, int blocks,
+                                         int beats) {
+    if (src0 == g_res_bad) return P2_WEIGHT_RESIDENCY_INVALID_SLOT;
+    for (size_t i = 0; i < g_res_count; ++i) {
+        const fpga_p2_resident_tile_t & t = g_p2_resident_tiles[i];
+        if (t.tensor == src0 && t.row0 == row0 && t.rows == rows && t.k_block0 == k0 && t.group_blocks == blocks &&
+            t.group_beats == beats) {
+            return (uint32_t) i;
+        }
+    }
+    return P2_WEIGHT_RESIDENCY_NO_SLOT;
+}
+static bool fpga_p2_residency_job_still_valid(const fpga_tile_job_t & job) {
+    if (!job.p2_residency_hit) return true;
+    if (job.p2_residency_slot >= g_res_count) return false;
+    const fpga_p2_resident_tile_t & t = g_p2_resident_tiles[job.p2_residency_slot];
+    return job.weight_src_off == t.qs_off && job.p2_residency_epoch == t.epoch && job.p2_residency_seal == t.seal;
+}
 static bool fpga_p2_dma_pipeline_slot_ranges(uint32_t, uint32_t, size_t, size_t) { return true; }
 static void fpga_p2_residency_build_tensor(const struct ggml_tensor *, int64_t, int64_t) {}
 static void fpga_log_prompt_weight_reuse(const char *, int64_t, long long, uint64_t) {}
@@ -509,7 +560,20 @@ PIPELINE_STUBS = r'''
 // Lookahead stubs: the job record and the real packer, without the helper threads.
 static constexpr size_t SCALE_BYTES = 0x400U;
 static uint32_t g_next_job = 1;
-static void fill_job(fpga_tile_job_t & job, const struct ggml_tensor * src0, const block_q8_0_t * act, int64_t row0, int rows,
+// Packed WEIGHT and the SCALE bytes of one tile; op_params[0] tells the tensors' scales apart.
+static void pack_tile(const struct ggml_tensor * src0, int64_t row0, int rows, int64_t k0, int blocks, uint32_t weight_off,
+                      uint32_t scale_off) {
+    const size_t pairs = ((size_t) rows + 1U) / 2U;
+    const int    beats = blocks * VPU_BLOCK_BEATS;
+    size_t written = 0;
+    const bool packed = fpga_pack_direct_weight_pair_range(reinterpret_cast<volatile uint32_t *>(g_ddr + weight_off), src0,
+        src0->data, row0, k0, rows, blocks, beats, 0U, pairs, false, &written);
+    assert(packed && written * 4U == pairs * (size_t) beats * 32U);
+    for (size_t i = 0; i < SCALE_BYTES; ++i) {
+        g_ddr[scale_off + i] = (uint8_t) ((size_t) row0 * 31U + (size_t) k0 * 7U + i + (size_t) src0->op_params[0]);
+    }
+}
+static bool fill_job(fpga_tile_job_t & job, const struct ggml_tensor * src0, const block_q8_0_t * act, int64_t row0, int rows,
                      int64_t k0, int blocks, int64_t col, uint32_t tile_id, int bank, uint32_t weight_off, uint32_t scale_off) {
     job = {};
     job.bank = bank; job.job_id = g_next_job++; job.tile_id = tile_id; job.tensor_id = 5U;
@@ -523,16 +587,23 @@ static void fill_job(fpga_tile_job_t & job, const struct ggml_tensor * src0, con
     job.weight_src_off = weight_off; job.scale_src_off = scale_off;
     job.act_group = act; job.src0 = src0;
     job.p3_split_scale = true; job.p3_act_group = act; job.scratch_bytes = 16U;
-    size_t written = 0;
-    const bool packed = fpga_pack_direct_weight_pair_range(reinterpret_cast<volatile uint32_t *>(g_ddr + weight_off), src0,
-        src0->data, row0, k0, rows, blocks, job.group_beats, 0U, pairs, false, &written);
-    assert(packed && written * 4U == job.weight_bytes);
-    for (size_t i = 0; i < SCALE_BYTES; ++i) g_ddr[scale_off + i] = (uint8_t) ((size_t) row0 * 31U + (size_t) k0 * 7U + i);
+    const uint32_t slot = g_p2_weight_residency_enabled ?
+        fpga_p2_residency_lookup(src0, row0, rows, k0, blocks, job.group_beats) : P2_WEIGHT_RESIDENCY_NO_SLOT;
+    if (slot == P2_WEIGHT_RESIDENCY_INVALID_SLOT) return false;
+    if (slot != P2_WEIGHT_RESIDENCY_NO_SLOT) {  // packed at registration
+        const fpga_p2_resident_tile_t & t = g_p2_resident_tiles[slot];
+        job.weight_src_off = t.qs_off; job.scale_src_off = t.scale_off;
+        job.p2_residency_hit = true; job.p2_residency_slot = slot;
+        job.p2_residency_epoch = t.epoch; job.p2_residency_seal = t.seal;
+        return true;
+    }
+    pack_tile(src0, row0, rows, k0, blocks, weight_off, scale_off);
+    return true;
 }
 static bool fpga_prepare_q8_tile_job(fpga_tile_job_t & job, const struct ggml_tensor * src0, const void *,
         const block_q8_0_t * act, int64_t row0, int rows, int64_t k0, int blocks, int64_t col, uint32_t tile_id, int bank,
         fpga_stage_totals_t *, fpga_prompt_weight_staging_t *, uint32_t weight_off, uint32_t scale_off) {
-    fill_job(job, src0, act, row0, rows, k0, blocks, col, tile_id, bank, weight_off, scale_off);
+    if (!fill_job(job, src0, act, row0, rows, k0, blocks, col, tile_id, bank, weight_off, scale_off)) return false;
     for (int i = 0; i < blocks * VPU_BLOCK_BEATS; ++i) {  // the production prepare also stages ACT at ACT_BASE
         ddr_write_i8x16(ACT_BASE + (uint32_t) i * 16U, act[i / VPU_BLOCK_BEATS].qs + (i % VPU_BLOCK_BEATS) * VPU_NUM_LANES);
     }
@@ -549,8 +620,7 @@ static bool fpga_p2_dma_pipeline_admit(fpga_p2_dma_pipeline_lookahead_t & l, con
         fpga_stage_totals_t * totals, uint32_t weight_off, uint32_t scale_off) {
     l = {};
     l.valid = true; l.totals = totals; l.source_epoch = g_p2_weight_residency_epoch; l.weight_data_base = data;
-    fill_job(l.job, src0, act, row0, rows, k0, blocks, col, tile_id, bank, weight_off, scale_off);
-    return true;
+    return fill_job(l.job, src0, act, row0, rows, k0, blocks, col, tile_id, bank, weight_off, scale_off);
 }
 static bool fpga_p2_dma_pipeline_finalize(fpga_p2_dma_pipeline_lookahead_t &) { return true; }
 static void fpga_p2_dma_pipeline_invalidate(fpga_p2_dma_pipeline_lookahead_t * l) { *l = {}; }
@@ -559,7 +629,7 @@ static void fpga_p2_dma_pipeline_invalidate(fpga_p2_dma_pipeline_lookahead_t * l
 CHECKS = r'''
 static bool has(const char * text) { return g_log.find(text) != std::string::npos; }
 
-static void reset(const char * env) {
+static void reset(const char * env, const char * next_env = nullptr) {
 #ifdef HAS_EARLY
     fpga_early_load_close();
 #endif
@@ -591,6 +661,12 @@ static void reset(const char * env) {
     g_next_job = 1;
     g_uio_found = true; g_dma2_opens = 0;
     if (env) setenv("FPGA_EARLY_LOAD", env, 1); else unsetenv("FPGA_EARLY_LOAD");
+    if (next_env) setenv("FPGA_NEXT_LOAD", next_env, 1); else unsetenv("FPGA_NEXT_LOAD");
+    g_p2_resident_tiles.fill({});
+    g_res_count = 0; g_res_next_off = RES_DDR_OFF; g_res_bad = nullptr;
+    g_p2_weight_residency_epoch = 1;
+    g_load_done_ns = -1; g_max_start_delay_ns = g_late_at_load = 0; g_post_read = true; g_timed_starts = 0;
+    g_log_moves = false; g_moves.clear(); g_next_fault.clear(); g_corrupt_col_beats = false;
     g_ns = 1000000;
 }
 static void init() {
@@ -603,55 +679,96 @@ static void init() {
     g_ns = 1000000;
 }
 
-struct run_t {
-    bool ok;
+// One decode matmul (m = 1): Q8_0 weights, one activation column and the graph node that writes the result.
+struct mm_t {
+    int n = 0, nb = 0;
+    std::vector<block_q8_0> weights;
+    std::vector<block_q8_0_t> acts;
     std::vector<float> out, want;
+    ggml_tensor src0, src1, node;
 };
-// One decode matmul (m = 1) through the production tile loop, and the same sums computed from the source data.
-static run_t matmul(int n, int nb, int max_rows, int max_blocks, uint32_t seed) {
-    g_vpu_max_rows = max_rows;
-    g_packed_q8_max_blocks = max_blocks;
-    static std::vector<block_q8_0> weights;
-    static std::vector<block_q8_0_t> acts;
-    weights.assign((size_t) n * (size_t) nb, block_q8_0());
-    acts.assign((size_t) nb, block_q8_0_t());
+static void make_mm(mm_t & m, int n, int nb, uint32_t seed, int salt, const char * name) {
+    m.n = n;
+    m.nb = nb;
+    m.weights.assign((size_t) n * (size_t) nb, block_q8_0());
+    m.acts.assign((size_t) nb, block_q8_0_t());
     uint32_t x = seed * 2654435761U + 1U;
     const auto next = [&x]() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return (int8_t) (x >> 11); };
-    for (auto & b : weights) for (auto & q : b.qs) q = next();
-    for (auto & b : acts) for (auto & q : b.qs) q = next();
-    ggml_tensor src0 = {}, dst = {};
-    src0.data = weights.data(); src0.nb[1] = (size_t) nb * sizeof(block_q8_0); snprintf(src0.name, sizeof(src0.name), "w");
-    run_t r = { false, std::vector<float>((size_t) n, -1.0f), std::vector<float>((size_t) n, 0.0f) };
-    dst.data = r.out.data(); dst.nb[0] = sizeof(float); dst.nb[1] = (size_t) n * sizeof(float);
+    for (auto & b : m.weights) for (auto & q : b.qs) q = next();
+    for (auto & b : m.acts) for (auto & q : b.qs) q = next();
+    m.out.assign((size_t) n, -1.0f);
+    m.want.assign((size_t) n, 0.0f);
+    m.src0 = {};
+    m.src0.type = GGML_TYPE_Q8_0;
+    m.src0.ne[0] = (int64_t) nb * 32; m.src0.ne[1] = n; m.src0.ne[2] = m.src0.ne[3] = 1;
+    m.src0.nb[1] = (size_t) nb * sizeof(block_q8_0);
+    m.src0.data = m.weights.data();
+    m.src0.op_params[0] = salt;
+    snprintf(m.src0.name, sizeof(m.src0.name), "%s", name);
+    m.src1 = {};
+    m.src1.type = GGML_TYPE_F32;
+    m.src1.ne[0] = (int64_t) nb * 32; m.src1.ne[1] = 1;
+    m.node = {};
+    m.node.type = GGML_TYPE_F32;
+    m.node.op = GGML_OP_MUL_MAT;
+    m.node.src[0] = &m.src0;
+    m.node.src[1] = &m.src1;
+    m.node.data = m.out.data();
+    m.node.nb[0] = sizeof(float);
+    m.node.nb[1] = (size_t) n * sizeof(float);
+}
+// Through the production tile loop.
+static bool run_mm(mm_t & m) {
     std::vector<float> accum;
     fpga_stage_totals_t totals = {};
 #ifdef HAS_EARLY
-    r.ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&src0, &dst, acts, &totals, "w", 0, nb * 32, n, 1, nb, accum);
+    const bool ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&m.src0, &m.node, m.acts, &totals, "w", 0, m.nb * 32, m.n, 1,
+                                                            m.nb, accum);
+    assert(accum.empty());  // decode results go straight into dst
+    return ok;
 #else  // 7e1d2db still takes the unused activation scales
-    r.ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&src0, &dst, acts, {}, &totals, "w", 0, nb * 32, n, 1, nb, accum);
+    return fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&m.src0, &m.node, m.acts, {}, &totals, "w", 0, m.nb * 32, m.n, 1,
+                                                   m.nb, accum);
 #endif
-    for (int row0 = 0; row0 < n; row0 += max_rows) {
-        const int rows = std::min(max_rows, n - row0);
-        for (int k0 = 0; k0 < nb;) {
-            const int blocks = packed_q8_group_blocks_for_rows(rows, nb - k0);
+}
+// The same sums computed from the source data.
+static void want_mm(mm_t & m) {
+    m.want.assign((size_t) m.n, 0.0f);
+    for (int row0 = 0; row0 < m.n; row0 += g_vpu_max_rows) {
+        const int rows = std::min(g_vpu_max_rows, m.n - row0);
+        for (int k0 = 0; k0 < m.nb;) {
+            const int blocks = packed_q8_group_blocks_for_rows(rows, m.nb - k0);
             std::vector<uint8_t> act, scale(64), w;
-            for (int b = 0; b < blocks; ++b) act.insert(act.end(), (uint8_t *) acts[(size_t) (k0 + b)].qs, (uint8_t *) acts[(size_t) (k0 + b)].qs + 32);
-            for (size_t i = 0; i < scale.size(); ++i) scale[i] = (uint8_t) ((size_t) row0 * 31U + (size_t) k0 * 7U + i);
+            for (int b = 0; b < blocks; ++b) act.insert(act.end(), (uint8_t *) m.acts[(size_t) (k0 + b)].qs, (uint8_t *) m.acts[(size_t) (k0 + b)].qs + 32);
+            for (size_t i = 0; i < scale.size(); ++i) scale[i] = (uint8_t) ((size_t) row0 * 31U + (size_t) k0 * 7U + i + (size_t) m.src0.op_params[0]);
             uint32_t scratch[4];
-            fpga_p3_pack_scratch_words(&acts[(size_t) k0], blocks, scratch, 4);
+            fpga_p3_pack_scratch_words(&m.acts[(size_t) k0], blocks, scratch, 4);
             for (int row = 0; row < rows; ++row) {
                 w.clear();
                 for (int b = 0; b < blocks; ++b) {
-                    const block_q8_0 & q = weights[(size_t) (row0 + row) * (size_t) nb + (size_t) (k0 + b)];
+                    const block_q8_0 & q = m.weights[(size_t) (row0 + row) * (size_t) m.nb + (size_t) (k0 + b)];
                     w.insert(w.end(), (const uint8_t *) q.qs, (const uint8_t *) q.qs + 32);
                 }
                 const int64_t q16 = q16_of(w.data(), act.data(), w.size(), scale.data(), scratch);
-                r.want[(size_t) (row0 + row)] += (float) q16 * (1.0f / 65536.0f);
+                m.want[(size_t) (row0 + row)] += (float) q16 * (1.0f / 65536.0f);
             }
             k0 += blocks;
         }
     }
-    return r;
+}
+
+struct run_t {
+    bool ok;
+    std::vector<float> out, want;
+};
+static run_t matmul(int n, int nb, int max_rows, int max_blocks, uint32_t seed) {
+    g_vpu_max_rows = max_rows;
+    g_packed_q8_max_blocks = max_blocks;
+    static mm_t m;
+    make_mm(m, n, nb, seed, 0, "w");
+    const bool ok = run_mm(m);
+    want_mm(m);
+    return { ok, m.out, m.want };
 }
 static bool same_bits(const std::vector<float> & a, const std::vector<float> & b) {
     return a.size() == b.size() && memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
@@ -686,7 +803,7 @@ static int case_tiles_reused_act() {
         expect_stats(tiles - 1, 1, 0);
         assert(g_early_total.late == 0 && g_early_total.act_early == (tiles > 1 ? 1 : 0));
         assert(g_zdma_split[3].desc == tiles);  // tiles - 1 copies on channel 2, the last tile by the old drain
-        assert(g_max_load_reads <= 80);
+        assert(g_max_load_reads <= 45);
         max_reads = std::max(max_reads, g_max_load_reads);
     }
     return max_reads;
@@ -780,6 +897,7 @@ static void case_faults() {
 static void case_init() {
     const auto disabled = [](const char * reason) {
         assert(!g_early_load_enabled && g_dma2 == nullptr && g_dma2_fd == -1 && g_open_fds == 0 && g_maps_live == 0);
+        assert(!g_next_load_enabled && has("[NEXT_LOAD_INIT] enabled=0\n"));
         assert(has((std::string("[EARLY_LOAD_INIT] enabled=0 reason=") + reason + "\n").c_str()));
     };
     const auto old_order_runs = [&](const char * reason) {
@@ -792,8 +910,10 @@ static void case_init() {
     for (const char * env : { "", "1" }) {
         reset(env); init();
         assert(g_early_load_enabled && g_dma2 == &g_regs2 && g_open_fds == 1 && g_maps_live == 1 && !has("[ERROR]"));
+        assert(g_next_load_enabled && has("[NEXT_LOAD_INIT] enabled=1\n"));
         fpga_early_load_close();
         assert(!g_early_load_enabled && g_dma2 == nullptr && g_open_fds == 0 && g_maps_live == 0);
+        assert(!g_next_load_enabled && g_next_src0 == nullptr && g_next_load.src0 == nullptr);
     }
     reset("2");
     bool fatal = false;
@@ -808,6 +928,329 @@ static void case_init() {
     reset(nullptr); g_dual_weight_enabled = false; init(); disabled("dual_weight_off"); assert(g_dma2_opens == 0);
     reset(nullptr); g_zdma_chain_scale = false; init(); disabled("scale_chain_off"); assert(g_dma2_opens == 0);
     reset(nullptr); g_vpu_pingpong_supported = false; init(); disabled("vpu_feature_missing"); assert(g_dma2_opens == 0);
+}
+
+// ----- chains of matmuls: the first tile of the next one is loaded while the last tile of this one computes -----
+// Registers every tile of m as resident.
+static void make_resident(mm_t & m) {
+    for (int row0 = 0; row0 < m.n; row0 += g_vpu_max_rows) {
+        const int rows = std::min(g_vpu_max_rows, m.n - row0);
+        for (int k0 = 0; k0 < m.nb;) {
+            const int blocks = packed_q8_group_blocks_for_rows(rows, m.nb - k0);
+            const size_t qs_bytes = (((size_t) rows + 1U) / 2U) * (size_t) blocks * VPU_BLOCK_BEATS * 32U;
+            const uint32_t qs_off = g_res_next_off;
+            const uint32_t scale_off = qs_off + (uint32_t) ((qs_bytes + 4095U) & ~(size_t) 4095U);
+            g_res_next_off = scale_off + 4096U;
+            assert(g_res_count < g_p2_resident_tiles.size() && g_res_next_off <= g_ddr_map_size);
+            pack_tile(&m.src0, row0, rows, k0, blocks, qs_off, scale_off);
+            fpga_p2_resident_tile_t & t = g_p2_resident_tiles[g_res_count++];
+            t = {};
+            t.tensor = &m.src0; t.row0 = row0; t.rows = rows; t.k_block0 = k0; t.group_blocks = blocks;
+            t.group_beats = blocks * VPU_BLOCK_BEATS; t.qs_bytes = qs_bytes; t.qs_off = qs_off; t.scale_off = scale_off;
+            t.epoch = g_p2_weight_residency_epoch;
+            t.seal = (uint32_t) g_res_count * 2U + 1U;
+            k0 += blocks;
+        }
+    }
+}
+static size_t first_slot(const mm_t & m) {
+    for (size_t i = 0; i < g_res_count; ++i) {
+        if (g_p2_resident_tiles[i].tensor == &m.src0 && g_p2_resident_tiles[i].row0 == 0 && g_p2_resident_tiles[i].k_block0 == 0) return i;
+    }
+    assert(false);
+    return 0;
+}
+// True if one of the moves reads the WEIGHT or the SCALE of m's first resident tile.
+static bool loads_first_tile(const std::vector<xfer_t> & moves, const mm_t & m) {
+    const fpga_p2_resident_tile_t & t = g_p2_resident_tiles[first_slot(m)];
+    for (const xfer_t & x : moves) {
+        const uint64_t off = x.src - DDR_BASE_PHYS;
+        if ((x.src >= DDR_BASE_PHYS && off >= t.qs_off && off < t.qs_off + t.qs_bytes) || x.src == DDR_BASE_PHYS + t.scale_off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct shape_t { int n, nb; };
+// Matmuls of one graph, in order; the hint is called before each, as the node loop does.
+struct chain_t {
+    std::deque<mm_t> mm;                     // addresses are stable: the fake residency and the hint keep them
+    std::vector<std::vector<xfer_t>> moves;  // DMA moves made while each matmul ran
+    mm_t & add(int n, int nb, bool resident = true) {
+        const int i = (int) mm.size();
+        mm.emplace_back();
+        char name[16];
+        snprintf(name, sizeof(name), "w%d", i);
+        make_mm(mm.back(), n, nb, 101U + (uint32_t) i, i + 1, name);
+        if (resident) make_resident(mm.back());
+        return mm.back();
+    }
+    bool run(size_t i) {
+        std::vector<ggml_tensor *> nodes;
+        for (mm_t & m : mm) nodes.push_back(&m.node);
+        ggml_cgraph graph = {};
+        graph.n_nodes = (int) nodes.size();
+        graph.nodes = nodes.data();
+        fpga_hint_next_matmul(&graph, (int) i);
+        g_moves.clear();
+        g_log_moves = true;
+        const bool ok = run_mm(mm[i]);
+        g_log_moves = false;
+        moves.push_back(g_moves);
+        return ok;
+    }
+    void run_all() {
+        for (size_t i = 0; i < mm.size(); ++i) assert(run(i));
+        for (mm_t & m : mm) {
+            want_mm(m);
+            assert(same_bits(m.out, m.want));
+        }
+        assert(!has("[ERROR]"));
+        expect_idle();
+        for (size_t i = 0; i < g_starts_log.size(); ++i) assert(g_starts_log[i].job == (uint32_t) i + 1U);  // ids in a row
+    }
+};
+
+// One chain with the preload on and with FPGA_NEXT_LOAD=0.
+static void check_chain(const std::vector<shape_t> & shapes, int max_rows, int max_blocks, long long ip_ns = 0,
+                        long long ch2_ns = 2000, long long believed_us = 0, int want_late = -1) {
+    std::vector<std::vector<float>> first_run;
+    for (const char * next_env : { "1", "0" }) {
+        reset(nullptr, next_env); init();
+        g_vpu_max_rows = max_rows;
+        g_packed_q8_max_blocks = max_blocks;
+        g_ip_ns = ip_ns; g_ch_ns[2] = ch2_ns; g_believed_us = believed_us;
+        const bool on = next_env[0] == '1';
+        chain_t c;
+        for (const shape_t & s : shapes) c.add(s.n, s.nb);
+        c.run_all();
+        const int handovers = (int) shapes.size() - 1;
+        const fpga_early_stats_t & st = g_early_total;
+        assert(st.next_loaded == (on ? handovers : 0) && st.next_used == st.next_loaded);
+        assert(st.next_mismatch == 0 && st.next_skip == 0 && g_next_load.src0 == nullptr);
+        for (size_t i = 1; i < c.mm.size(); ++i) {
+            assert(loads_first_tile(c.moves[i - 1], c.mm[i]) == on);  // loaded by the matmul before
+            assert(loads_first_tile(c.moves[i], c.mm[i]) == !on);     // and then not again
+        }
+        if (on) {
+            for (size_t i = 0; i < g_starts_log.size(); ++i) assert(g_starts_log[i].bank == (int) (i & 1));
+            for (mm_t & m : c.mm) first_run.push_back(m.out);
+            assert(want_late < 0 || st.late == want_late);
+        } else {
+            for (size_t i = 0; i < c.mm.size(); ++i) assert(same_bits(c.mm[i].out, first_run[i]));
+        }
+    }
+}
+
+static void case_direct_dst() {  // T1: several column groups per row range, dst starts at -1
+    static const int shapes[][4] = { { 24, 16, 8, 4 }, { 40, 9, 8, 3 }, { 300, 108, 256, 54 } };
+    for (const auto & s : shapes) {
+        reset("0"); init();
+        const run_t old_order = matmul(s[0], s[1], s[2], s[3], 61U);
+        assert(old_order.ok && same_bits(old_order.out, old_order.want));
+        reset(nullptr); init();
+        const run_t r = matmul(s[0], s[1], s[2], s[3], 61U);
+        assert(r.ok && !has("[ERROR]") && same_bits(r.out, r.want) && same_bits(r.out, old_order.out));
+    }
+}
+
+static void case_next_load() {  // T4
+    check_chain({ { 40, 4 }, { 24, 4 } }, 8, 54);                  // same COL_BEATS
+    check_chain({ { 40, 6 }, { 24, 3 } }, 8, 54);                  // B narrower
+    check_chain({ { 40, 3 }, { 24, 6 } }, 8, 54);                  // B wider
+    check_chain({ { 8, 4 }, { 24, 4 } }, 8, 54);                   // A has one tile
+    check_chain({ { 24, 8 }, { 16, 7 }, { 24, 8 } }, 8, 4);        // two column groups per row range
+    check_chain({ { 40, 4 }, { 24, 6 }, { 8, 3 }, { 32, 4 }, { 16, 8 }, { 40, 6 }, { 9, 5 }, { 8, 4 } }, 8, 54);
+}
+
+static void case_next_load_timing() {  // T5: X done before, during and after the load of B's first tile
+    struct timing_t { long long ip_ns, ch2_ns, believed_us; int late; };
+    static const timing_t timings[] = {  // late: every early load of A and B, and A's next load
+        { 0, 2000, 0, 0 },     { 10000, 2000, 10, 0 }, { 10000, 2000, 0, 0 },
+        { 60000, 2000, 60, 7 }, { 60000, 2000, 0, 7 },  { 0, 60000, 0, 7 },  { 10000, 60000, 0, 7 },
+    };
+    for (const timing_t & t : timings) {
+        check_chain({ { 40, 4 }, { 24, 4 } }, 8, 54, t.ip_ns, t.ch2_ns, t.believed_us, t.late);
+    }
+}
+
+static void case_next_load_mismatch() {  // T6
+    for (const std::string how : { "tensor", "seal", "epoch", "prompt" }) {
+        reset(nullptr); init();
+        g_vpu_max_rows = 8;
+        g_packed_q8_max_blocks = 54;
+        chain_t c;
+        c.add(40, 4);
+        mm_t & b = c.add(24, 4);
+        mm_t other;
+        make_mm(other, 24, 4, 7U, 9, "other");
+        make_resident(other);
+        assert(c.run(0) && g_next_load.src0 == &b.src0 && g_early_total.next_loaded == 1);
+        mm_t * run = &b;
+        if (how == "tensor") run = &other;
+        if (how == "seal") g_p2_resident_tiles[first_slot(b)].seal ^= 2U;
+        if (how == "epoch") g_p2_resident_tiles[first_slot(b)].epoch += 1U;
+        if (how == "prompt") assert(fpga_next_load_take(nullptr).src0 == nullptr && g_next_load.src0 == nullptr);
+        g_next_src0 = nullptr;
+        g_moves.clear();
+        g_log_moves = true;
+        assert(run_mm(*run));
+        g_log_moves = false;
+        want_mm(c.mm[0]);
+        want_mm(*run);
+        assert(!has("[ERROR]") && same_bits(c.mm[0].out, c.mm[0].want) && same_bits(run->out, run->want));
+        assert(g_early_total.next_used == 0 && g_early_total.next_mismatch == 1 && g_next_load.src0 == nullptr);
+        assert(has((std::string("[NEXT_LOAD] mismatch=") + (how == "seal" || how == "epoch" ? "tile" : "tensor")).c_str()));
+        assert(loads_first_tile(g_moves, *run));  // the normal load
+        expect_idle();
+    }
+}
+
+static void case_next_load_skip() {  // T7
+    std::vector<std::string> traces[2];
+    for (int off = 0; off < 2; ++off) {
+        reset(nullptr, off ? "0" : "1"); init();
+        g_vpu_max_rows = 8;
+        g_packed_q8_max_blocks = 54;
+        chain_t c;
+        c.add(40, 6, false);
+        c.add(24, 4, false);  // not resident
+        g_tracing = true;
+        assert(c.run(0));
+        g_tracing = false;
+        traces[off] = g_trace;
+        assert(g_early_total.next_skip == (off ? 0 : 1) && g_early_total.next_loaded == 0);
+        assert(c.run(1));
+        for (size_t i = 0; i < 2; ++i) {
+            want_mm(c.mm[i]);
+            assert(same_bits(c.mm[i].out, c.mm[i].want));
+        }
+        assert(!has("[ERROR]"));
+        expect_idle();
+    }
+    assert(!traces[0].empty() && traces[0] == traces[1]);  // the same accesses in the same order
+
+    reset(nullptr); init();
+    g_vpu_max_rows = 8;
+    g_packed_q8_max_blocks = 54;
+    chain_t c;
+    c.add(40, 4, false);
+    mm_t & b = c.add(24, 4);
+    g_res_bad = &b.src0;  // broken residency metadata
+    assert(!c.run(0));
+    assert(has("[ERROR] P2_RESIDENCY_HOST_METADATA_FAIL next_load") && g_next_load.src0 == nullptr);
+    assert(g_prefetch_loads == 4);  // A's own early loads only
+    for (const xfer_t & x : c.moves[0]) assert(x.src < DDR_BASE_PHYS + RES_DDR_OFF || x.src >= DDR_BASE_PHYS + g_ddr_map_size);
+}
+
+static void case_next_load_faults() {  // T8: each fault while B's first tile is loaded
+    struct fault_t { const char * name; const char * log; };
+    static const fault_t faults[] = {
+        { "ch2_error", "ZDMA ch2 error" }, { "ch2_hang", "ZDMA ch2 completion timeout" },
+        { "ch2_short", "ZDMA ch2 byte count mismatch" }, { "ch2_stuck", "" },
+        { "reject", "DUAL_WEIGHT_HW_REJECT" }, { "bank_pre", "REG_BANK readback mismatch phase=pre" },
+        { "bank_post", "REG_BANK readback mismatch phase=post" }, { "col_beats", "REG_COL_BEATS readback mismatch" },
+    };
+    for (const fault_t & f : faults) for (int slow = 0; slow < 2; ++slow) {
+        reset(nullptr); init();
+        g_vpu_max_rows = 8;
+        g_packed_q8_max_blocks = 54;
+        g_ip_ns = slow ? 60000 : 0;
+        const std::string name = f.name;
+        chain_t c;
+        c.add(40, 4);
+        c.add(24, 6);
+        if (name == "col_beats") g_corrupt_col_beats = true; else g_next_fault = name;
+        bool fatal = false, ok = false;
+        try {
+            ok = c.run(0);
+        } catch (const std::runtime_error & e) {
+            fatal = strstr(e.what(), "ZDMA channel 2 EN remained set") != nullptr;
+            assert(fatal);
+        }
+        assert(g_faulted && !ok && g_next_load.src0 == nullptr);
+        assert(fatal == (name == "ch2_stuck"));
+        assert(g_starts_at_fault == 5 && (int) g_starts_log.size() == 5);  // all of A started, nothing after the fault
+        if (!fatal) {
+            assert(has("[ERROR]") && has(f.log));
+            for (int ch = 0; ch < 3; ++ch) assert(chan_regs(ch).ZDMA_CH_CTRL2.v == 0U && !g_ch[ch].busy);
+        }
+        g_regs2.ZDMA_CH_CTRL2.v = 0U;
+    }
+}
+
+static void case_next_load_switch() {  // T9
+    reset(nullptr, "0"); init();
+    assert(g_early_load_enabled && !g_next_load_enabled && has("[NEXT_LOAD_INIT] enabled=0\n"));
+    reset(nullptr, ""); init();
+    assert(g_next_load_enabled && has("[NEXT_LOAD_INIT] enabled=1\n"));
+    reset("0", "1"); init();
+    assert(!g_early_load_enabled && !g_next_load_enabled && has("[NEXT_LOAD_INIT] enabled=0\n"));
+    reset(nullptr, "2");
+    bool fatal = false;
+    try { init(); } catch (const std::runtime_error & e) { fatal = strstr(e.what(), "FPGA_NEXT_LOAD accepts only 0 or 1") != nullptr; }
+    assert(fatal && g_dma2_opens == 0);
+}
+
+static void case_hint() {  // T10
+    mm_t kv_k, kv_v, f32_weight, f16_act, f16_dst, vocab, prompt, target;
+    make_mm(kv_k, 8, 4, 1U, 0, "cache_k_l0 (view) (permuted)");
+    make_mm(kv_v, 8, 4, 2U, 0, "cache_v_l0 (view)");
+    make_mm(f32_weight, 8, 4, 3U, 0, "f32");
+    f32_weight.src0.type = GGML_TYPE_F32;
+    make_mm(f16_act, 8, 4, 4U, 0, "f16_act");
+    f16_act.src1.type = GGML_TYPE_F16;
+    make_mm(f16_dst, 8, 4, 5U, 0, "f16_dst");
+    f16_dst.node.type = GGML_TYPE_F16;
+    make_mm(vocab, 8, 4, 6U, 0, "output");
+    vocab.src0.ne[1] = 262144;
+    make_mm(prompt, 8, 4, 7U, 0, "blk.0.attn_q.weight");
+    prompt.src1.ne[1] = 5;
+    make_mm(target, 8, 4, 8U, 0, "blk.1.attn_q.weight");
+    ggml_tensor other = {};  // not a MUL_MAT; its sources must not be read
+    other.op = GGML_OP_ADD;
+    other.type = GGML_TYPE_F32;
+
+    std::vector<ggml_tensor *> nodes = { &other, &kv_k.node, &kv_v.node, &f32_weight.node, &f16_act.node, &f16_dst.node,
+                                         &vocab.node, &other, &target.node, &other };
+    ggml_cgraph g = {};
+    const auto use = [&](std::vector<ggml_tensor *> & list) { g.n_nodes = (int) list.size(); g.nodes = list.data(); };
+    reset(nullptr); init();
+    use(nodes);
+    fpga_hint_next_matmul(&g, 0);
+    assert(g_next_src0 == &target.src0);
+    fpga_hint_next_matmul(&g, 8);  // nothing after it
+    assert(g_next_src0 == nullptr);
+    std::vector<ggml_tensor *> many = { &other, &prompt.node, &target.node };
+    use(many);
+    g_next_src0 = &target.src0;
+    fpga_hint_next_matmul(&g, 0);  // the next FPGA matmul has several columns
+    assert(g_next_src0 == nullptr);
+    fpga_hint_next_matmul(&g, 1);
+    assert(g_next_src0 == &target.src0);
+    reset(nullptr, "0"); init();
+    use(nodes);
+    g_next_src0 = &target.src0;
+    fpga_hint_next_matmul(&g, 0);
+    assert(g_next_src0 == nullptr);
+}
+
+// T11: W and X share a row range and both results are read during the load of B's first tile; channel 2 is fast,
+// so only the order of the two reads keeps X from being added before W replaces dst.
+static void case_w_then_x() {
+    for (int nb : { 108, 74, 107 }) for (long long ip_ns : { 0LL, 60000LL }) {  // 54+54, 37+37, 54+53 (old order)
+        reset(nullptr); init();
+        g_vpu_max_rows = 256;
+        g_packed_q8_max_blocks = 54;
+        g_ch_ns[2] = 100;
+        g_ip_ns = ip_ns;
+        chain_t c;
+        c.add(256, nb, false);
+        c.add(256, 4);
+        c.run_all();
+        assert(g_early_total.next_loaded == 1 && g_early_total.next_used == 1 && g_early_total.next_mismatch == 0);
+    }
 }
 #endif
 
@@ -851,8 +1294,55 @@ int main(int argc, char ** argv) {
     case_init();
     puts("case 8 ok: environment, missing uio6, self-test failures, missing features");
     printf("max PL register reads in one early load (X done at the first REG_STATUS read): %d\n", max_reads);
+    case_direct_dst();
+    puts("T1 ok: decode writes dst directly, several column groups, accum stays empty");
+    case_next_load();
+    puts("T4 ok: first tile of the next matmul preloaded (same/narrower/wider COL_BEATS, one tile, chain of 8)");
+    case_next_load_timing();
+    puts("T5 ok: preload with X done before/during/after the load");
+    case_next_load_mismatch();
+    puts("T6 ok: other tensor, seal, epoch, prompt: normal load");
+    case_next_load_skip();
+    puts("T7 ok: not resident keeps the order; broken metadata fails the matmul with no preload");
+    case_next_load_faults();
+    puts("T8 ok: faults during the preload");
+    case_next_load_switch();
+    puts("T9 ok: FPGA_NEXT_LOAD switch");
+    case_hint();
+    puts("T10 ok: fpga_hint_next_matmul on a ggml_cgraph");
+    case_w_then_x();
+    puts("T11 ok: the tile before the last is read before the last");
+    reset(nullptr); init();
+    for (int tiles : { 2, 5, 27 }) expect_good((reset(nullptr), init(), matmul(tiles * 8, 4, 8, 54, 3U)), tiles);
+    printf("T2 ok: START at most %lld ns after the load channels, over %d timed starts\n", g_max_start_delay_ns, g_timed_starts);
+    assert(g_timed_starts > 0);
 #endif
     return 0;
+}
+'''
+
+
+# T2 and T8: what the early-load block does around its two REG_BANK readbacks and its START.
+PROBES = r'''
+static void probe_pre(bool next_matmul_load) {
+    g_post_read = false;
+    g_load_done_ns = -1;
+    g_late_at_load = g_early_total.late;
+    if (!next_matmul_load || g_next_fault.empty()) return;
+    const std::string fault = g_next_fault;
+    g_next_fault.clear();
+    g_ch2_fault = fault == "ch2_error" ? 1 : fault == "ch2_hang" ? 2 : fault == "ch2_stuck" ? 3 : fault == "ch2_short" ? 4 : 0;
+    g_inject_reject = fault == "reject";
+    g_corrupt_bank_pre = fault == "bank_pre";
+    g_corrupt_bank_post = fault == "bank_post";
+}
+static void probe_start() {
+    assert(g_post_read && g_load_done_ns >= 0);  // after the phase=post readback
+    if (g_early_total.late == g_late_at_load) {
+        assert(g_ns - g_load_done_ns <= 3000);
+        g_max_start_delay_ns = std::max(g_max_start_delay_ns, g_ns - g_load_done_ns);
+        ++g_timed_starts;
+    }
 }
 '''
 
@@ -860,12 +1350,14 @@ int main(int argc, char ** argv) {
 def harness(source, early):
     constants = between("#define REG_BASE_PHYS", "static constexpr size_t  FPGA_P2_PACK_PARALLEL_MIN_BYTES", source)
     constants += between("static constexpr int P2_HOOK_READ_ROWS", "\n", source) + "\n"
+    if early:
+        constants += between("static const int64_t     g_vocab_projection_min_n", "\n", source) + "\n"
     assert constants.count("typedef uint32_t U32;") == 1
     constants = constants.replace("typedef uint32_t U32;", "typedef Reg U32;")
     types = definition("enum fpga_slot_state_t", source) + ";\n"
     types += "".join(typedef(n, source) for n in ("fpga_stage_totals_t", "fpga_tile_job_t",
                                                   "fpga_p2_dma_pipeline_lookahead_t", "fpga_token_timing_t",
-                                                  "zdma_completion_info_t"))
+                                                  "zdma_completion_info_t", "fpga_p2_resident_tile_t"))
     types += between("typedef bool (*fpga_dma_poll_hook_fn)", "} fpga_dma_poll_hook_t;", source) + "} fpga_dma_poll_hook_t;\n"
     for name in ("struct fpga_zdma_split_t", "struct fpga_dma_seg_t", "struct fpga_p2_descriptor_words_t",
                  "struct fpga_prompt_weight_staging_t"):
@@ -914,13 +1406,21 @@ def harness(source, early):
                       "static bool fpga_p2_prefetch_read_finish(", "static bool fpga_p2_weight_prefetch_promote(",
                       "static bool fpga_p2_weight_prefetch_dma(")
     if early:
+        functions += take("static bool fpga_p2_prefetch_read_complete(")
+        types += PROBES
         block = between(EARLY_BEGIN, EARLY_END, source)
         for phase in ("pre", "post"):  # fault injection at exactly these two readbacks
             read = "const uint32_t rb_%s = vpu_rd32(REG_BANK);" % phase
             assert block.count(read) == 1, read
-            block = block.replace(read, "const uint32_t rb_%s = vpu_rd32(REG_BANK) ^ bank_fault(g_corrupt_bank_%s);" %
-                                  (phase, phase))
+            probe = "probe_pre(c.y == nullptr); " if phase == "pre" else ""
+            done = "" if phase == "pre" else " g_post_read = true;"
+            block = block.replace(read, "%sconst uint32_t rb_%s = vpu_rd32(REG_BANK) ^ bank_fault(g_corrupt_bank_%s);%s" %
+                                  (probe, phase, phase, done))
+        launch = "    const long long ip_start_ns = monotonic_now_ns();\n"
+        assert block.count(launch) == 1, launch
+        block = block.replace(launch, "    probe_start();\n" + launch)
         functions += block
+        functions += take("static bool should_bypass_vocab_projection_to_cpu(", 'extern "C" void fpga_hint_next_matmul(')
     functions += take("static void store_dst_value(", "static inline void p2_cycle_mark(",
                       "static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(")
     return "\n".join([PRELUDE, constants, STATE, types, STUBS, counters, functions, CHECKS])
@@ -955,4 +1455,4 @@ with tempfile.TemporaryDirectory(prefix="fpga-early-load-") as tmp:
     asan = build("asan", "new.cpp", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"], ["-DHAS_EARLY"])
     subprocess.run([str(asan)], check=True, stdout=subprocess.DEVNULL)
     print("ran asan")
-    print("PASS test-fpga-early-load (8 cases)")
+    print("PASS test-fpga-early-load (cases 1-8, T1-T11)")

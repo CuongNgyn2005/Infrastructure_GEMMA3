@@ -97,6 +97,10 @@ void fpga_spu_run_node(const struct ggml_cgraph * g, int node_n);
 void fpga_spu_verify_begin(const struct ggml_cgraph * g, int node_n);
 void fpga_spu_verify_end(const struct ggml_cgraph * g, int node_n);
 
+// Thread 0, before a GGML_OP_MUL_MAT node runs: lets the FPGA load the first tile of the graph's next FPGA
+// matmul while the last tile of this one computes.
+void fpga_hint_next_matmul(const struct ggml_cgraph * g, int node_n);
+
 #ifdef __cplusplus
 }
 #endif

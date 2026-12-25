@@ -509,6 +509,7 @@ typedef struct {
     bool     early_loaded;    // loaded and set up during the previous tile's compute: only START is left
     uint32_t early_act_off;   // DDR offset of the ACT staged for the early load, 0 = not staged
     uint32_t result_ddr_off;  // DDR offset of this tile's SPU_OUT copy from SPU_OUT_BASE
+    float *  dst_rows;        // decode: dst rows this tile's result goes to; nullptr = the accum buffer (prompt)
 } fpga_tile_job_t;
 
 // Next tile's identity and its DDR source slot; no bank or device ownership.
@@ -808,8 +809,8 @@ static uint64_t  g_zdma_chain_bytes                 = 0;
 static long long g_zdma_chain_total_byte_errors     = 0;
 static bool      g_p2_cycle_phases_enabled          = false;
 static long long g_p2_cycle_count                   = 0;
-enum { P2HW_ADMIT, P2HW_STORE, P2HW_STAGE_ACT, P2HW_COUNT };
-enum { P2CP_PRE, P2CP_DRAIN, P2CP_RELEASE, P2CP_ACT, P2CP_SUBMIT, P2CP_ADMIT, P2CP_PREFETCH, P2CP_TAIL, P2CP_STORE, P2CP_TOTAL, P2CP_COUNT };
+enum { P2HW_ADMIT, P2HW_STAGE_ACT, P2HW_COUNT };
+enum { P2CP_PRE, P2CP_DRAIN, P2CP_RELEASE, P2CP_ACT, P2CP_SUBMIT, P2CP_ADMIT, P2CP_PREFETCH, P2CP_TAIL, P2CP_TOTAL, P2CP_COUNT };
 static long long g_p2_cycle_us[P2CP_COUNT]             = {};
 static long long g_p2_pack_offload_jobs                = 0;
 static long long g_p2_pack_offload_helper_us[3]        = {};
@@ -917,6 +918,9 @@ struct fpga_early_stats_t {
     long long late = 0, late_us = 0;                          // loads that ended before Y was set up
     long long act_early = 0;                                  // ACTs carried by the load chain
     long long copy_us = 0;                                    // channel-2 result copies, start -> seen done
+    long long next_loaded = 0, next_used = 0;                 // first tiles loaded by the matmul before, and used
+    long long next_skip = 0, next_mismatch = 0;               // not resident; not the tile that came next
+    long long next_wait_us = 0;                               // rest of that load after X's result was read
 };
 static fpga_early_stats_t g_early_graph = {};
 static fpga_early_stats_t g_early_total = {};
@@ -1200,6 +1204,7 @@ static void fpga_report_ignored_env() {
         "FPGA_P2_RESIDENCY_MB", "FPGA_P2_CYCLE_PHASES", "FPGA_VPU_UIO", "FPGA_DDR_UIO",
         "FPGA_DMA_UIO",         "FPGA_DMA_PROFILE",     "FPGA_TEARDOWN_TRACE",
         "FPGA_BW_REPORT",       "FPGA_DUAL_WEIGHT",     "FPGA_EARLY_LOAD",
+        "FPGA_NEXT_LOAD",
     };
     for (char ** entry = environ; entry && *entry; ++entry) {
         if (strncmp(*entry, "FPGA_", 5) != 0) {
@@ -2811,11 +2816,16 @@ static bool wait_vpu_done(uint32_t * final_status) {
 
 // VPU DONE only means the SPU FIFO took the last token; wait for SPU quiescence
 // before reusing SPU_PARAM/SPU_OUT.
-static bool wait_spu_stream_quiescent(const char * context, bool require_zero_counters) {
+// status_only: the caller has checked the counters itself, so a quiet STATUS is enough.
+static bool wait_spu_stream_quiescent(const char * context, bool require_zero_counters, bool status_only = false) {
     const long long t0    = now_us();
     long long       polls = 0;
     while (true) {
         const uint32_t status        = vpu_rd32(REG_SPU_STREAM_STATUS);
+        if (status_only && (status & SPU_STREAM_STATUS_QUIESCENT) != 0U) {
+            g_spu_stream_status = status;
+            return true;
+        }
         const uint32_t count         = vpu_rd32(REG_SPU_STREAM_COUNT);
         const uint32_t done          = vpu_rd32(REG_SPU_STREAM_DONE);
         const uint32_t out           = vpu_rd32(REG_SPU_STREAM_OUT);
@@ -2840,7 +2850,7 @@ static bool wait_spu_stream_quiescent(const char * context, bool require_zero_co
     }
 }
 
-static bool wait_spu_stream_outputs(const fpga_tile_job_t & job) {
+static bool wait_spu_stream_outputs(const fpga_tile_job_t & job, bool status_only = false) {
     const uint32_t  target_out    = job.spu_stream_out_before + (uint32_t) job.rows;
     const uint32_t  expected_raw  = job.spu_stream_count_before + (uint32_t) job.rows * (uint32_t) job.group_blocks;
     const uint32_t  expected_done = job.spu_stream_done_before + 1U;
@@ -2884,7 +2894,7 @@ static bool wait_spu_stream_outputs(const fpga_tile_job_t & job) {
                     last_job, last_bank);
                 return false;
             }
-            return wait_spu_stream_quiescent("stream completion", false);
+            return wait_spu_stream_quiescent("stream completion", false, status_only);
         }
         if (now - t0 > g_ip_timeout_us) {
             LOGE(
@@ -5903,8 +5913,9 @@ static bool fpga_p2_result_read_check(const fpga_tile_job_t & job,
     }
     if (job.rows <= 0 || (size_t) job.rows > (SPU_OUT_END - SPU_OUT_BASE) / 16U ||
         (size_t) job.rows * 16U > job.spu_result_bytes || job.col < 0 ||
-        (size_t) job.rows > accum.size() ||
-        (uint64_t) job.col > (accum.size() - (size_t) job.rows) / (size_t) job.rows ||
+        (job.dst_rows ? job.col != 0 :
+                        (size_t) job.rows > accum.size() ||
+                            (uint64_t) job.col > (accum.size() - (size_t) job.rows) / (size_t) job.rows) ||
         (size_t) job.result_ddr_off + (size_t) job.rows * 16U > SPU_OUT_END - SPU_OUT_BASE) {
         LOGE("P2 result span rejected job=%u", job.job_id);
         return false;
@@ -5928,21 +5939,23 @@ static inline int64_t fpga_p2_result_decode_row(uint64_t low, uint64_t high, uin
     return q16;
 }
 
-static inline bool fpga_p2_result_accumulate_row(const fpga_tile_job_t & job, float * accum_col, int row,
+static inline bool fpga_p2_result_accumulate_row(const fpga_tile_job_t & job, float * out, bool add, int row,
                                                  uint16_t row_id, int64_t q16) {
     if (row_id != (uint16_t) row) {
         LOGE("SPU_OUT row mismatch job=%u tile=%u bank=%d row=%d got_row=%u q16=%lld", job.job_id, job.tile_id,
              job.bank, row, (unsigned) row_id, (long long) q16);
         return false;
     }
-    accum_col[(size_t) row] += (float) q16 * (1.0f / 65536.0f);
+    const float value = (float) q16 * (1.0f / 65536.0f);
+    out[(size_t) row] = add ? out[(size_t) row] + value : value;
     return true;
 }
 
 // Reads rows [row_begin, row_end) of SPU_OUT and accumulates them into accum.
 // Rows are always consumed in ascending order, each exactly once per job.
 static bool fpga_p2_result_read_rows(fpga_tile_job_t & job, std::vector<float> & accum, int row_begin, int row_end) {
-    float *         accum_col = &accum[(size_t) (job.col * job.rows)];
+    float * const out = job.dst_rows ? job.dst_rows : &accum[(size_t) (job.col * job.rows)];
+    const bool    add = !job.dst_rows || job.k_block0 != 0;  // a row range's first column group replaces dst
     const volatile uint32_t * result_src = reinterpret_cast<const volatile uint32_t *>(
         ddr_ptr(SPU_OUT_BASE + job.result_ddr_off, (size_t) job.rows * 16U));
     int row = row_begin;
@@ -5959,9 +5972,9 @@ static bool fpga_p2_result_read_rows(fpga_tile_job_t & job, std::vector<float> &
                                  : : "r"(buf), "r"(wide_src + (size_t) row * 2U) : "v16", "v17", "memory");
             uint16_t row_id;
             int64_t  q16 = fpga_p2_result_decode_row(buf[0], buf[1], &row_id);
-            if (!fpga_p2_result_accumulate_row(job, accum_col, row, row_id, q16)) return false;
+            if (!fpga_p2_result_accumulate_row(job, out, add, row, row_id, q16)) return false;
             q16 = fpga_p2_result_decode_row(buf[2], buf[3], &row_id);
-            if (!fpga_p2_result_accumulate_row(job, accum_col, row + 1, row_id, q16)) return false;
+            if (!fpga_p2_result_accumulate_row(job, out, add, row + 1, row_id, q16)) return false;
         }
     }
 #endif
@@ -5987,7 +6000,7 @@ static bool fpga_p2_result_read_rows(fpga_tile_job_t & job, std::vector<float> &
         {
             q16 = ddr_read_spu_q16_row(SPU_OUT_BASE + job.result_ddr_off + (uint32_t) row * 16U, &row_id);
         }
-        if (!fpga_p2_result_accumulate_row(job, accum_col, row, row_id, q16)) return false;
+        if (!fpga_p2_result_accumulate_row(job, out, add, row, row_id, q16)) return false;
     }
     return true;
 }
@@ -6066,6 +6079,19 @@ static bool fpga_p2_prefetch_read_finish(fpga_p2_prefetch_read_ctx_t & ctx) {
     ctx.done = true;
     ctx.ok = rows_ok && fpga_p2_result_read_publish(*ctx.job, ctx.totals, ctx.read_us, false);
     return ctx.ok;
+}
+
+// Completes the read that the load's hook left undone.
+static bool fpga_p2_prefetch_read_complete(fpga_p2_prefetch_read_ctx_t & ctx) {
+    if (!ctx.job || ctx.done) {
+        return ctx.ok;
+    }
+    if (ctx.started) {
+        ++g_p2_weight_prefetch_partial_reads;
+        return fpga_p2_prefetch_read_finish(ctx);
+    }
+    ++g_p2_weight_prefetch_late_reads;
+    return fpga_accumulate_pl_scaled_q8_tile_job(*ctx.job, *ctx.accum, ctx.totals, false);
 }
 
 static bool fpga_p2_weight_prefetch_promote(fpga_p2_dma_pipeline_lookahead_t & lookahead,
@@ -6192,6 +6218,11 @@ static int                 g_dma2_fd            = -1;
 static bool                g_early_load_enabled = false;
 static bool                g_early_was_enabled  = false;  // for the end-of-run log, after the close
 
+// The first tile of the next FPGA matmul, loaded while the last tile of the current one computes.
+static const struct ggml_tensor * g_next_src0         = nullptr;  // set by fpga_hint_next_matmul()
+static bool                       g_next_load_enabled = false;    // FPGA_NEXT_LOAD; needs the early load
+static fpga_tile_job_t            g_next_load         = {};       // the tile the idle bank holds, src0 == nullptr = none
+
 // Returns nullptr when channel 2 is mapped and idle, else the reason. Nothing is written here.
 static const char * fpga_early_open_dma2(volatile dma_ctrl ** regs, int * fd) {
     std::string dev, name, uio;
@@ -6269,6 +6300,9 @@ static void fpga_early_load_close(void) {
         g_dma2_fd = -1;
     }
     g_early_load_enabled = false;
+    g_next_load_enabled  = false;
+    g_next_src0          = nullptr;
+    g_next_load          = {};
 }
 
 // A known pattern goes to PL SPU_OUT on channel 0 and comes back on channel 2, over the path of the result
@@ -6314,6 +6348,10 @@ static const char * fpga_early_load_self_test(void) {
 
 // Chooses the tile order for the whole run; any unmet condition keeps the old one.
 static void fpga_early_load_init(void) {
+    const char * const next_env = getenv("FPGA_NEXT_LOAD");
+    if (next_env && next_env[0] != '\0' && strcmp(next_env, "0") != 0 && strcmp(next_env, "1") != 0) {
+        fpga_fatal("FPGA_NEXT_LOAD accepts only 0 or 1, got '%s'", next_env);
+    }
     g_early_load_enabled = false;
     g_early_total        = {};
     const char * const env    = getenv("FPGA_EARLY_LOAD");
@@ -6341,6 +6379,8 @@ static void fpga_early_load_init(void) {
         fpga_early_load_close();
     }
     fpga_log_line(true, "EARLY_LOAD_INIT", true, "enabled=%d reason=%s", g_early_load_enabled ? 1 : 0, reason);
+    g_next_load_enabled = g_early_load_enabled && !(next_env && strcmp(next_env, "0") == 0);
+    fpga_log_line(true, "NEXT_LOAD_INIT", true, "enabled=%d", g_next_load_enabled ? 1 : 0);
 }
 
 static inline void fpga_early_add(long long fpga_early_stats_t::*field, long long value) {
@@ -6352,9 +6392,11 @@ static void fpga_early_log(const char * tag, const char * scope, const fpga_earl
                            bool force_flush) {
     fpga_log_line(true, tag, force_flush,
                   "%son=%d early=%lld first=%lld geometry=%lld other=%lld load_to_start_us=%lld gap_us=%lld "
-                  "late=%lld late_us=%lld act_early=%lld copy_us=%lld",
+                  "late=%lld late_us=%lld act_early=%lld copy_us=%lld next_loaded=%lld next_used=%lld next_skip=%lld "
+                  "next_mismatch=%lld next_wait_us=%lld",
                   scope, on ? 1 : 0, s.early, s.first, s.geometry, s.other, s.load_to_start_us, s.gap_us, s.late,
-                  s.late_us, s.act_early, s.copy_us);
+                  s.late_us, s.act_early, s.copy_us, s.next_loaded, s.next_used, s.next_skip, s.next_mismatch,
+                  s.next_wait_us);
 }
 
 // fpga_p2_dma_pipeline_prepare_activation() into the ACT slot of the job's bank: channel 0 reads the
@@ -6514,7 +6556,7 @@ static bool fpga_early_take_done(fpga_tile_job_t &     job,
     if (!vpu_verify_done_job(job, vpu_status)) {
         return false;
     }
-    if (!wait_spu_stream_outputs(job)) {
+    if (!wait_spu_stream_outputs(job, true)) {
         g_pl_scale_stream_drops += (long long) (vpu_rd32(REG_SPU_STREAM_DROP) - job.spu_stream_drop_before);
         g_pl_scale_stream_errors += (long long) (vpu_rd32(REG_SPU_STREAM_ERROR) - job.spu_stream_error_before);
         return false;
@@ -6541,16 +6583,18 @@ static bool fpga_early_take_done(fpga_tile_job_t &     job,
     if (totals && job.event_spu_finality_us > totals->last_ip_output_ready_mono_us) {
         totals->last_ip_output_ready_mono_us = job.event_spu_finality_us;
     }
-    return wait_spu_stream_quiescent("early drain", false);
+    return wait_spu_stream_quiescent("early drain", false, true);
 }
 
 enum fpga_early_step_t { EARLY_WAIT_X, EARLY_COPY_X, EARLY_DONE };
 enum fpga_early_result_t { EARLY_FAIL, EARLY_NOT_YET, EARLY_PROGRESS };
 
 struct fpga_early_ctx_t {
-    fpga_tile_job_t *             x;       // computing; its result leaves on channel 2
-    fpga_tile_job_t *             y;       // being loaded
-    fpga_p2_prefetch_read_ctx_t * read;    // host work of the old order: the tile before X
+    fpga_tile_job_t *             x;          // computing; its result leaves on channel 2
+    fpga_tile_job_t *             y;          // being loaded and set up; nullptr = the next matmul's tile, load only
+    int                           load_bank;  // REG_BANK during the load
+    fpga_p2_prefetch_read_ctx_t * read;       // host work of the old order: the tile before X
+    fpga_p2_prefetch_read_ctx_t * x_read;     // X's own result, read once it is in DDR; nullptr = left to the caller
     fpga_stage_totals_t *         totals;
     const char *                  tensor_name;
     int                           layer_id;
@@ -6558,13 +6602,13 @@ struct fpga_early_ctx_t {
     fpga_early_step_t             step           = EARLY_WAIT_X;
     long long                     status_read_ns = 0;  // previous REG_STATUS read of the hook
     long long                     copy_start_us  = 0;
+    long long                     x_read_end_us  = 0;  // monotonic; 0 = the hook did not finish x_read
 };
 
 // One step of taking X and setting up Y. Without blocking, REG_STATUS is read only once X can be done and
 // at most once per microsecond: every read on the register port costs the WEIGHT stream a few cycles.
 static fpga_early_result_t fpga_early_step(fpga_early_ctx_t & c, bool blocking) {
     fpga_tile_job_t & x = *c.x;
-    fpga_tile_job_t & y = *c.y;
     const uint32_t result_bytes = (uint32_t) x.spu_result_bytes;
     const uint32_t result_off   = EARLY_RESULT_OFF + (uint32_t) (x.bank & 1) * EARLY_RESULT_SLOT_BYTES;
     if (c.step == EARLY_WAIT_X) {
@@ -6638,7 +6682,8 @@ static fpga_early_result_t fpga_early_step(fpga_early_ctx_t & c, bool blocking) 
         }
         x.output_dma_ready = true;
         // X first: its FREE/FREE write carries X's JOB_ID, and Y's must be the last one.
-        if (!fpga_release_pl_scaled_q8_tile_job(x, true, y.bank) || !fpga_early_prepare_job(y, c.totals)) {
+        if (!fpga_release_pl_scaled_q8_tile_job(x, true, c.load_bank) ||
+            (c.y && !fpga_early_prepare_job(*c.y, c.totals))) {
             return EARLY_FAIL;
         }
         c.step = EARLY_DONE;
@@ -6654,12 +6699,69 @@ static bool fpga_early_poll(void * context, long long elapsed_us) {
         const fpga_early_result_t r = fpga_early_step(c, false);
         if (r == EARLY_FAIL) return false;
         if (r == EARLY_PROGRESS) return true;
+    } else if (c.x_read && (!c.read->job || c.read->done)) {
+        const bool ok = fpga_p2_prefetch_read_poll_chunked(c.x_read, elapsed_us);
+        if (c.x_read->done && c.x_read_end_us == 0) {
+            c.x_read_end_us = monotonic_now_us();
+        }
+        return ok;
     }
     return fpga_p2_prefetch_read_poll_chunked(c.read, elapsed_us);
 }
 
-// Loads Y = ready.job (WEIGHT, SCALE, ACT) while X = running computes. On success X is released with its
-// result in DDR and Y only needs START. load_end_us receives the time both channels were done.
+// Loads job's WEIGHT halves and the channel-0 extras while c.x computes and leaves on channel 2. load_end_us
+// receives the time both channels were done.
+static bool fpga_early_run_load(const fpga_tile_job_t & job, const fpga_dma_seg_t * segs, size_t seg_count,
+                                fpga_early_ctx_t & c, long long * load_end_us) {
+    // REG_BANK = job's bank is read back before either channel writes (bank select and data use different ports).
+    const uint32_t want_bank = (uint32_t) (job.bank & 1) * 3U;
+    vpu_select_banks(job.bank, job.bank);
+    const uint32_t rb_pre = vpu_rd32(REG_BANK);
+    if ((rb_pre & 3U) != want_bank) {
+        LOGE("early load REG_BANK readback mismatch phase=pre want=0x%x got=0x%08x job=%u", want_bank, rb_pre,
+             job.job_id);
+        return false;
+    }
+    const fpga_dma_poll_hook_t hook = { fpga_early_poll, &c };
+    const long long t0 = now_us();
+    bool ok = fpga_dual_weight_transfer(job, segs, seg_count, "PREFETCH_W", &hook);
+    const long long dt = now_us() - t0;
+    *load_end_us = monotonic_now_us();
+    if (ok && c.step != EARLY_DONE) {
+        fpga_early_add(&fpga_early_stats_t::late, 1);
+        const long long late_start = now_us();
+        while (ok && c.step != EARLY_DONE) {
+            ok = fpga_early_step(c, true) != EARLY_FAIL;
+        }
+        fpga_early_add(&fpga_early_stats_t::late_us, now_us() - late_start);
+    }
+    if (!ok) {
+        fpga_dma2_drain("early load failure");
+        return false;
+    }
+    const uint32_t rb_post = vpu_rd32(REG_BANK);
+    if ((rb_post & 3U) != want_bank) {
+        LOGE("early load REG_BANK readback mismatch phase=post want=0x%x got=0x%08x job=%u", want_bank, rb_post,
+             job.job_id);
+        return false;
+    }
+    size_t even_bytes = 0U, odd_bytes = 0U;
+    fpga_dual_weight_split_bytes(job, &even_bytes, &odd_bytes);
+    ++g_zdma_chain_jobs;
+    g_zdma_chain_segments += (long long) seg_count + 1;
+    g_zdma_chain_bytes += (uint64_t) even_bytes;
+    for (size_t i = 0U; i < seg_count; ++i) {
+        g_zdma_chain_bytes += (uint64_t) segs[i].bytes;
+    }
+    ++g_zdma_chain_scale_prefetched;
+    ++g_p2_weight_prefetch_jobs;
+    g_p2_weight_prefetch_bytes += (uint64_t) job.weight_bytes;
+    g_p2_weight_prefetch_dma_us += dt;
+    return true;
+}
+
+// Loads Y = ready.job (WEIGHT, SCALE, ACT) while X = running computes. On success X is released, X's result
+// is in DDR and Y is STARTed. load_end_us receives the time both channels were done.
 static bool fpga_early_load_dma(fpga_p2_dma_pipeline_lookahead_t & ready, fpga_tile_job_t & running,
                                 fpga_p2_prefetch_read_ctx_t * read_ctx, fpga_stage_totals_t * totals,
                                 const char * tensor_name, int layer_id, int64_t k, int64_t n, int64_t m,
@@ -6690,53 +6792,140 @@ static bool fpga_early_load_dma(fpga_p2_dma_pipeline_lookahead_t & ready, fpga_t
         segs[seg_count++] = { DDR_BASE_PHYS + (uint64_t) job.early_act_off, LMM_BASE_PHYS + (uint64_t) ACT_BASE,
                               job.act_bytes, 0U };
     }
-    // REG_BANK = Y is read back before either channel writes (bank select and data use different ports).
-    const uint32_t want_bank = (uint32_t) (job.bank & 1) * 3U;
-    vpu_select_banks(job.bank, job.bank);
-    const uint32_t rb_pre = vpu_rd32(REG_BANK);
-    if ((rb_pre & 3U) != want_bank) {
-        LOGE("early load REG_BANK readback mismatch phase=pre want=0x%x got=0x%08x job=%u", want_bank, rb_pre,
-             job.job_id);
-        return false;
-    }
-    fpga_early_ctx_t c = { &running, &job, read_ctx, totals, tensor_name, layer_id, k, n, m };
-    const fpga_dma_poll_hook_t hook = { fpga_early_poll, &c };
-    const long long t0 = now_us();
-    bool ok = fpga_dual_weight_transfer(job, segs, seg_count, "PREFETCH_W", &hook);
-    const long long dt = now_us() - t0;
-    *load_end_us = monotonic_now_us();
-    if (ok && c.step != EARLY_DONE) {
-        fpga_early_add(&fpga_early_stats_t::late, 1);
-        const long long late_start = now_us();
-        while (ok && c.step != EARLY_DONE) {
-            ok = fpga_early_step(c, true) != EARLY_FAIL;
-        }
-        fpga_early_add(&fpga_early_stats_t::late_us, now_us() - late_start);
-    }
-    if (!ok) {
-        fpga_dma2_drain("early load failure");
-        return false;
-    }
-    const uint32_t rb_post = vpu_rd32(REG_BANK);
-    if ((rb_post & 3U) != want_bank) {
-        LOGE("early load REG_BANK readback mismatch phase=post want=0x%x got=0x%08x job=%u", want_bank, rb_post,
-             job.job_id);
+    fpga_early_ctx_t c = { &running, &job, job.bank, read_ctx, nullptr, totals, tensor_name, layer_id, k, n, m };
+    if (!fpga_early_run_load(job, segs, seg_count, c, load_end_us)) {
         return false;
     }
     job.weight_prefetched = true;
     job.scale_prefetched  = true;
     job.early_loaded      = true;
-    size_t even_bytes = 0U, odd_bytes = 0U;
-    fpga_dual_weight_split_bytes(job, &even_bytes, &odd_bytes);
-    ++g_zdma_chain_jobs;
-    g_zdma_chain_segments += (long long) seg_count + 1;
-    g_zdma_chain_bytes += (uint64_t) even_bytes + (uint64_t) job.scale_bytes +
-                          (job.act_bank_reused ? 0U : (uint64_t) job.act_bytes);
-    ++g_zdma_chain_scale_prefetched;
     if (!job.act_bank_reused) fpga_early_add(&fpga_early_stats_t::act_early, 1);
-    ++g_p2_weight_prefetch_jobs;
-    g_p2_weight_prefetch_bytes += (uint64_t) job.weight_bytes;
-    g_p2_weight_prefetch_dma_us += dt;
+    // Y starts here, before any host work that is left.
+    job.handoff_prev_output_ready_us = running.event_spu_finality_us;
+    job.handoff_prev_retire_us       = running.event_retire_us;
+    return fpga_early_start_job(job, totals);
+}
+
+// ----- the first tile of the next matmul -----
+// The first tile of g_next_src0 as a load into the bank x does not use: 1 = filled in, 0 = nothing to load,
+// -1 = broken residency metadata. No job id and no register is used here.
+static int fpga_next_load_prepare(fpga_tile_job_t & job, const fpga_tile_job_t & x) {
+    const struct ggml_tensor * const src0 = g_next_src0;
+    if (!src0 || x.spu_result_bytes > EARLY_RESULT_SLOT_BYTES) {
+        return 0;
+    }
+    const int64_t nb           = src0->ne[0] / VPU_QK8_0;
+    const int     rows         = (int) std::min<int64_t>(g_vpu_max_rows, src0->ne[1]);
+    const int     group_blocks = rows > 0 && nb > 0 && nb <= INT_MAX ? packed_q8_group_blocks_for_rows(rows, (int) nb) : 0;
+    const int     group_beats  = group_blocks * VPU_BLOCK_BEATS;
+    size_t        weight_bytes = 0U, scale_bytes = 0U, pairs = 0U, words_per_pair = 0U, scale_entries = 0U;
+    uint32_t      slot         = P2_WEIGHT_RESIDENCY_NO_SLOT;
+    if (group_blocks > 0 && g_p2_weight_residency_enabled &&
+        fpga_p2_dma_pipeline_geometry((size_t) rows, (size_t) group_blocks, group_beats, &weight_bytes, &scale_bytes,
+                                      &pairs, &words_per_pair, &scale_entries, true) &&
+        pairs >= 2U && scale_bytes <= P3_BANK_BYTES) {
+        slot = fpga_p2_residency_lookup(src0, 0, rows, 0, group_blocks, group_beats);
+    }
+    if (slot == P2_WEIGHT_RESIDENCY_INVALID_SLOT) {
+        LOGE("P2_RESIDENCY_HOST_METADATA_FAIL next_load tensor=%s action=no_dma", src0->name);
+        return -1;
+    }
+    if (slot == P2_WEIGHT_RESIDENCY_NO_SLOT) {
+        fpga_early_add(&fpga_early_stats_t::next_skip, 1);
+        return 0;
+    }
+    const fpga_p2_resident_tile_t & resident = g_p2_resident_tiles[slot];
+    job                    = {};
+    job.bank               = 1 - (x.bank & 1);
+    job.tile_id            = (uint32_t) job.bank;
+    job.src0               = src0;
+    job.rows               = rows;
+    job.group_blocks       = group_blocks;
+    job.group_beats        = group_beats;
+    job.weight_bytes       = weight_bytes;
+    job.scale_bytes        = scale_bytes;
+    job.p3_split_scale     = true;
+    job.weight_src_off     = resident.qs_off;
+    job.scale_src_off      = resident.scale_off;
+    job.p2_residency_hit   = true;
+    job.p2_residency_slot  = slot;
+    job.p2_residency_epoch = resident.epoch;
+    job.p2_residency_seal  = resident.seal;
+    return 1;
+}
+
+// Loads next while X, the last tile of this matmul, computes. W is the tile before X when its result is still
+// unread, else nullptr. On success both results are read and g_next_load names the tile in the idle bank.
+static bool fpga_next_load_dma(const fpga_tile_job_t & next, fpga_tile_job_t & x, fpga_tile_job_t * w,
+                               std::vector<float> & accum, fpga_stage_totals_t * totals, const char * tensor_name,
+                               int layer_id, int64_t k, int64_t n, int64_t m) {
+    if (!fpga_p2_residency_job_still_valid(next) || x.output_dma_ready || x.hardware_released) {
+        LOGE("next load precondition failed tensor=%s x_job=%u", next.src0->name, x.job_id);
+        return false;
+    }
+    if (next.group_beats != x.group_beats) {
+        // The WEIGHT write path takes its geometry from this register; X latched its own at START.
+        vpu_wr32(REG_COL_BEATS, (uint32_t) next.group_beats);
+        mmio_fence();
+        const uint32_t got = vpu_rd32(REG_COL_BEATS);
+        if (got != (uint32_t) next.group_beats) {
+            LOGE("next load REG_COL_BEATS readback mismatch want=%d got=%u x_job=%u", next.group_beats, got, x.job_id);
+            return false;
+        }
+    }
+    const fpga_dma_seg_t scale = { DDR_BASE_PHYS + (uint64_t) next.scale_src_off,
+                                   LMM_BASE_PHYS + (uint64_t) SPU_PARAM_BASE +
+                                       (uint64_t) (next.bank & 1) * P3_BANK_BYTES,
+                                   next.scale_bytes, 2U };
+    fpga_p2_prefetch_read_ctx_t w_read = { w, &accum, totals, false, true };
+    fpga_p2_prefetch_read_ctx_t x_read = { &x, &accum, totals, false, true };
+    fpga_early_ctx_t c = { &x, nullptr, next.bank, &w_read, &x_read, totals, tensor_name, layer_id, k, n, m };
+    long long load_end_us = 0;
+    if (!fpga_early_run_load(next, &scale, 1U, c, &load_end_us)) {
+        return false;
+    }
+    if (c.x_read_end_us > 0) {
+        fpga_early_add(&fpga_early_stats_t::next_wait_us, load_end_us - c.x_read_end_us);
+    }
+    if (!fpga_p2_prefetch_read_complete(w_read) || !fpga_p2_prefetch_read_complete(x_read)) {
+        return false;
+    }
+    g_next_load = next;
+    fpga_early_add(&fpga_early_stats_t::next_loaded, 1);
+    return true;
+}
+
+static void fpga_next_load_mismatch(const fpga_tile_job_t & next, const char * reason) {
+    fpga_early_add(&fpga_early_stats_t::next_mismatch, 1);
+    fpga_log_line(true, "NEXT_LOAD", true, "mismatch=%s tensor=%s bank=%d action=normal_load", reason, next.src0->name,
+                  next.bank);
+}
+
+// Start of every FPGA matmul: hands over the preloaded tile and clears the record.
+static fpga_tile_job_t fpga_next_load_take(const struct ggml_tensor * src0) {
+    const fpga_tile_job_t next = g_next_load;
+    g_next_load = {};
+    if (next.src0 && next.src0 != src0) {
+        fpga_next_load_mismatch(next, "tensor");
+        return {};
+    }
+    return next;
+}
+
+// True if the bank already holds exactly the WEIGHT and SCALE that job would load.
+static bool fpga_next_load_use(const fpga_tile_job_t & next, const fpga_tile_job_t & job) {
+    const bool same =
+        job.src0 == next.src0 && job.bank == next.bank && job.row0 == 0 && job.k_block0 == 0 && job.col == 0 &&
+        job.rows == next.rows && job.group_blocks == next.group_blocks && job.group_beats == next.group_beats &&
+        job.weight_src_off == next.weight_src_off && job.weight_bytes == next.weight_bytes &&
+        job.scale_src_off == next.scale_src_off && job.scale_bytes == next.scale_bytes && job.p3_split_scale &&
+        job.p2_residency_hit && job.p2_residency_slot == next.p2_residency_slot &&
+        job.p2_residency_epoch == next.p2_residency_epoch && job.p2_residency_seal == next.p2_residency_seal;
+    if (!same) {
+        fpga_next_load_mismatch(next, "tile");
+        return false;
+    }
+    fpga_early_add(&fpga_early_stats_t::next_used, 1);
     return true;
 }
 
@@ -6768,9 +6957,12 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                                                     std::vector<float> &              accum) {
     fpga_p2_residency_build_tensor(src0, n, nb);
 
-    uint32_t        tile_id           = 0;
+    // The matmul before may have loaded this one's first tile; that tile then keeps its bank.
+    fpga_tile_job_t next_load         = fpga_next_load_take(m == 1 ? src0 : nullptr);
+    uint32_t        tile_id           = next_load.src0 ? (uint32_t) next_load.bank : 0U;
     fpga_tile_job_t slots[2]          = {};
     fpga_tile_job_t * running        = nullptr;
+    fpga_tile_job_t * unread         = nullptr;  // tile before the last one, when its result is left to the next load
     long long reused_jobs = 0;
     uint64_t avoided_weight_bytes = 0;
     const bool overlap_results = g_vpu_descriptor_supported;
@@ -6787,18 +6979,8 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                       SPU_OUT_END <= SPU_PARAM_BASE,
                   "result overlap requires disjoint input/output DDR windows");
 
-    const auto store_rows = [&](int64_t completed_row0, int completed_rows) {
-        const long long store0 = now_us();
-        for (int64_t col = 0; col < m; ++col) {
-            const float * accum_col = &accum[(size_t) (col * completed_rows)];
-            for (int row = 0; row < completed_rows; ++row) {
-                store_dst_value(dst, completed_row0 + row, col, accum_col[(size_t) row]);
-            }
-        }
-        if (totals) {
-            totals->host_accum_us += now_us() - store0;
-        }
-    };
+    // Decode results go straight into dst.
+    float * const decode_dst = m == 1 ? static_cast<float *>(dst->data) : nullptr;
     // Prompt columns retain their established staging/bank-reuse loop.
     const bool can_carry_to_row = overlap_results && m == 1;
 
@@ -6813,7 +6995,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
 
     for (int64_t row0 = 0; row0 < n; row0 += g_vpu_max_rows) {
         const int rows = (int) std::min<int64_t>(g_vpu_max_rows, n - row0);
-        if (!running) {
+        if (!decode_dst) {
             accum.assign((size_t) (m * rows), 0.0f);
         }
 
@@ -6935,23 +7117,21 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                     prepared.weight_prefetched = false;
                     prepared.scale_prefetched  = false;
                 }
+                if (next_load.src0) {
+                    prepared.weight_prefetched = prepared.scale_prefetched = fpga_next_load_use(next_load, prepared);
+                    next_load.src0 = nullptr;
+                }
                 prepared.weight_bank_reused = m > 1 && weight_bank_loaded[bank];
                 prepared.act_bank_reused = reuse_act && act_bank_valid[bank];
                 prepared.p3_scratch_valid = p3_scratch_valid;
+                prepared.dst_rows = decode_dst ? decode_dst + row0 : nullptr;
 
-                // Work the prefetch DMA wait can hide: admit the tile after ready, store a finished
-                // row range, stage ready's activation (this job's ACT DMA is already done).
+                // Work the prefetch DMA wait can hide: admit the tile after ready, stage ready's activation
+                // (this job's ACT DMA is already done).
                 const auto host_work = [&](int step) {
                     const bool have_ready = ready.valid && !ready.consumed;
                     if (step == P2HW_ADMIT) {
                         return !have_ready || admit_next_tile(ready.job);
-                    }
-                    if (step == P2HW_STORE) {
-                        if (running && running->row0 != row0) {
-                            store_rows(running->row0, running->rows);
-                            accum.assign((size_t) (m * rows), 0.0f);
-                        }
-                        return true;
                     }
                     if (early_on) {
                         // Ready's ACT goes out in its own load chain; stage the tile after it.
@@ -7058,8 +7238,8 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                         return false;
                     }
                     p2_cycle_mark(P2CP_ACT, &cp_last);
-                    if (!(prepared.early_loaded ? fpga_early_start_job(prepared, totals) :
-                                                  fpga_submit_q8_tile_job(prepared, totals))) {
+                    // An early-loaded tile was started at the end of its own load.
+                    if (!prepared.early_loaded && !fpga_submit_q8_tile_job(prepared, totals)) {
                         fpga_p2_dma_pipeline_invalidate(&lookahead);
                         return false;
                     }
@@ -7084,26 +7264,16 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                             return false;
                         }
                         p2_cycle_mark(P2CP_PREFETCH, &cp_last);
-                        if (!read_ctx.done) {
-                            if (read_ctx.started) {
-                                if (!fpga_p2_prefetch_read_finish(read_ctx)) return false;
-                                ++g_p2_weight_prefetch_partial_reads;
-                            } else {
-                                if (!fpga_accumulate_pl_scaled_q8_tile_job(*running, accum, totals, false)) return false;
-                                ++g_p2_weight_prefetch_late_reads;
-                            }
-                        } else if (!read_ctx.ok) {
+                        if (early_on && g_next_src0 && !read_ctx.started && row0 + rows >= n && ib0 + group_blocks >= nb) {
+                            unread = running;  // last tile: the next matmul's load can hide this read
+                        } else if (!fpga_p2_prefetch_read_complete(read_ctx)) {
                             return false;
                         }
                         p2_cycle_mark(P2CP_TAIL, &cp_last);
-                        if (totals) {
+                        if (totals && !unread) {
                             ++totals->result_overlap_jobs;
                             totals->result_overlap_host_us += running->host_result_us;
                         }
-                        if (read_ctx.host_step == P2HW_STORE && !fpga_p2_prefetch_host_step(read_ctx)) {
-                            return false;
-                        }
-                        p2_cycle_mark(P2CP_STORE, &cp_last);
                         if (cp_top) { g_p2_cycle_us[P2CP_TOTAL] += now_us() - cp_top; ++g_p2_cycle_count; }
                     } else {
                         if (overlap_results) {
@@ -7117,12 +7287,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                                 totals->result_overlap_host_us += running->host_result_us;
                             }
                         }
-                        if (running->row0 != row0) {
-                            // B is running but accum still holds A: store A before reuse.
-                            store_rows(running->row0, running->rows);
-                            accum.assign((size_t) (m * rows), 0.0f);
-                        }
-                        // Finalize the next tile only after A is accumulated (and stored at a row change).
+                        // Finalize the next tile only after A is accumulated.
                         if (lookahead.valid && !fpga_p2_dma_pipeline_finalize(lookahead)) {
                             fpga_p2_dma_pipeline_invalidate(&lookahead);
                             return false;
@@ -7197,16 +7362,46 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
             return false;
         }
         if (running) {
-            if (!fpga_wait_and_drain_q8_tile_job(*running, totals, tensor_name, layer_id, k, n, m, 0)) {
+            fpga_tile_job_t next  = {};
+            const int       state = early_on ? fpga_next_load_prepare(next, *running) : 0;
+            if (state < 0) {
                 return false;
             }
-            if (!fpga_accumulate_pl_scaled_q8_tile_job(*running, accum, totals)) {
-                return false;
+            if (state > 0) {
+                if (!fpga_next_load_dma(next, *running, unread, accum, totals, tensor_name, layer_id, k, n, m)) {
+                    return false;
+                }
+            } else {
+                if (unread) {
+                    ++g_p2_weight_prefetch_late_reads;
+                    if (!fpga_accumulate_pl_scaled_q8_tile_job(*unread, accum, totals, false)) {
+                        return false;
+                    }
+                }
+                if (!fpga_wait_and_drain_q8_tile_job(*running, totals, tensor_name, layer_id, k, n, m, 0) ||
+                    !fpga_accumulate_pl_scaled_q8_tile_job(*running, accum, totals)) {
+                    return false;
+                }
             }
-            running = nullptr;
+            if (unread && totals) {
+                ++totals->result_overlap_jobs;
+                totals->result_overlap_host_us += unread->host_result_us;
+            }
+            running = unread = nullptr;
         }
 
-        store_rows(row0, rows);
+        if (!decode_dst) {
+            const long long store0 = now_us();
+            for (int64_t col = 0; col < m; ++col) {
+                const float * accum_col = &accum[(size_t) (col * rows)];
+                for (int row = 0; row < rows; ++row) {
+                    store_dst_value(dst, row0 + row, col, accum_col[(size_t) row]);
+                }
+            }
+            if (totals) {
+                totals->host_accum_us += now_us() - store0;
+            }
+        }
     }
     if (g_p3_matmul_active) {
         const uint32_t delta = vpu_rd32(REG_P3_REJECT_COUNT) - p3_reject_before;
@@ -9344,11 +9539,11 @@ void fpga_cleanup(void) {
         P2_HELPER_SPIN_US, P2_FINALIZE_SPIN_US, helper_spin_takes, helper_sleep_takes, g_p2_wait_spin_hits,
         g_p2_wait_sleeps, g_p2_first_tile_4way_jobs);
     fpga_log_line(true, "P2_CYCLE_PHASES", true,
-        "enabled=%d cycles=%lld pre_us=%lld drain_us=%lld release_us=%lld act_us=%lld submit_us=%lld admit_us=%lld prefetch_us=%lld tail_us=%lld store_us=%lld total_us=%lld",
+        "enabled=%d cycles=%lld pre_us=%lld drain_us=%lld release_us=%lld act_us=%lld submit_us=%lld admit_us=%lld prefetch_us=%lld tail_us=%lld total_us=%lld",
         g_p2_cycle_phases_enabled ? 1 : 0, g_p2_cycle_count,
         g_p2_cycle_us[P2CP_PRE], g_p2_cycle_us[P2CP_DRAIN], g_p2_cycle_us[P2CP_RELEASE],
         g_p2_cycle_us[P2CP_ACT], g_p2_cycle_us[P2CP_SUBMIT], g_p2_cycle_us[P2CP_ADMIT],
-        g_p2_cycle_us[P2CP_PREFETCH], g_p2_cycle_us[P2CP_TAIL], g_p2_cycle_us[P2CP_STORE],
+        g_p2_cycle_us[P2CP_PREFETCH], g_p2_cycle_us[P2CP_TAIL],
         g_p2_cycle_us[P2CP_TOTAL]);
     fpga_log_line(true, "ZDMA_LEAN_SETUP", true,
         "lean_desc=%lld", g_zdma_lean_setup_desc);
@@ -9486,6 +9681,32 @@ extern "C" void fpga_advance_sequence_position(int n_tokens) {
 static bool should_bypass_vocab_projection_to_cpu(const char * tensor_name, int64_t k, int64_t n, int64_t m) {
     (void) tensor_name;
     return m == 1 && k > 0 && n >= g_vocab_projection_min_n;
+}
+
+// Thread 0, before a MUL_MAT node runs: remembers the weight of the next matmul of this graph that the FPGA
+// will run, if that one has a single column.
+extern "C" void fpga_hint_next_matmul(const struct ggml_cgraph * g, int node_n) {
+    g_next_src0 = nullptr;
+    if (!g_next_load_enabled) {
+        return;
+    }
+    for (int i = node_n + 1; i < g->n_nodes; ++i) {
+        const struct ggml_tensor * const node = g->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        const struct ggml_tensor * const src0 = node->src[0];
+        const struct ggml_tensor * const src1 = node->src[1];
+        if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
+            strncmp(src0->name, "cache_k", 7) == 0 || strncmp(src0->name, "cache_v", 7) == 0 ||
+            should_bypass_vocab_projection_to_cpu(src0->name, src0->ne[0], src0->ne[1], src1->ne[1])) {
+            continue;  // runs on the CPU
+        }
+        if (src1->ne[1] == 1) {
+            g_next_src0 = src0;
+        }
+        return;
+    }
 }
 
 extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,

@@ -3216,7 +3216,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
+        // Their forward functions are empty, so no thread has to run or wait for them.
+        switch (node->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                continue;
+            default:
+                break;
+        }
+
 #ifdef USE_FPGA
+        if (state->ith == 0 && node->op == GGML_OP_MUL_MAT) {
+            fpga_hint_next_matmul(cgraph, node_n);
+        }
         // TASK P1: same class in every thread (pure function of the graph and the env).
         int fpga_spu_cls = 0;
         if (g_fpga_spu_ops_on) {
