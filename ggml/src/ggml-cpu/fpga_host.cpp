@@ -1663,6 +1663,37 @@ static void fpga_ddr_claim_exclusive(void) {
                   dev_path.c_str(), unreadable);
 }
 
+// True when FPGA_VPU_UIO names a device, or the board has a UIO device named MY_IP.
+static bool fpga_vpu_uio_present(void) {
+    const char * const ref = getenv("FPGA_VPU_UIO");
+    if (ref && ref[0] != '\0') {
+        return true;
+    }
+    std::string dev_path;
+    size_t      bytes = 0;
+    return find_uio_device("MY_IP", &dev_path, &bytes);
+}
+
+// For a board whose device tree has no MY_IP node (ZCU102): maps the same range through /dev/mem, which gives it
+// the same uncached device memory type as UIO. Needs root.
+static void fpga_map_vpu_devmem(void) {
+    const int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        fpga_fatal("no MY_IP UIO device at 0x%llx and /dev/mem cannot be opened errno=%d (%s); run with sudo",
+                   (unsigned long long) REG_BASE_PHYS, errno, strerror(errno));
+    }
+    void * const map = mmap(nullptr, VPU_MAP_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) REG_BASE_PHYS);
+    const int    saved_errno = errno;
+    close(fd);
+    if (map == MAP_FAILED) {
+        fpga_fatal("mmap /dev/mem for MY_IP at 0x%llx size=0x%zx failed errno=%d (%s)",
+                   (unsigned long long) REG_BASE_PHYS, VPU_MAP_BYTES, saved_errno, strerror(saved_errno));
+    }
+    g_vpu_map_base   = map;
+    g_vpu_map_size   = VPU_MAP_BYTES;
+    g_vpu_map_source = "/dev/mem(MY_IP,O_SYNC)";
+}
+
 static bool map_registers_dma_ddr(void) {
     fpga_ddr_claim_exclusive();
     if (!map_uio_region("dma-controller", "FPGA_DMA_UIO", DMA_BASE_PHYS, sizeof(dma_ctrl), sizeof(dma_ctrl), "ZDMA",
@@ -1672,7 +1703,9 @@ static bool map_registers_dma_ddr(void) {
     g_dma = (volatile dma_ctrl *) g_dma_map_base;
 
     // Map only the register/local-memory window up to the SPU windows, not the whole advertised segment.
-    if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, VPU_MAP_BYTES, VPU_MAP_BYTES, "MY_IP/VPU",
+    if (!fpga_vpu_uio_present()) {
+        fpga_map_vpu_devmem();
+    } else if (!map_uio_region("MY_IP", "FPGA_VPU_UIO", REG_BASE_PHYS, VPU_MAP_BYTES, VPU_MAP_BYTES, "MY_IP/VPU",
                         VPU_MAP_BYTES, &g_vpu_map_base, &g_vpu_map_size, nullptr, &g_vpu_map_source, nullptr)) {
         fpga_fatal("Required UIO MY_IP mapping failed; refusing initialization");
     }
