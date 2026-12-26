@@ -402,7 +402,7 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
         printf("\n[Time to First Token]\n");
         printf("%-28s = %10.2f s (model loading not included)\n", "Waiting time", data.t_p_eval_ms / 1000.0);
         printf("%-28s = %10d tokens\n", "Prompt length", data.n_p_eval);
-        printf("%-28s = %10.2f tokens/s\n", "Prompt processing speed",
+        printf("%-28s = %10.2f tokens/s\n", "Prompt read speed (CPU + PL)",
                data.t_p_eval_ms > 0.0 ? 1000.0 * data.n_p_eval / data.t_p_eval_ms : 0.0);
     }
 #endif
