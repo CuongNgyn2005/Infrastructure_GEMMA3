@@ -396,6 +396,15 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 
 #ifdef USE_FPGA
     printf("\n--- Summary ---\n");
+    if (ctx) {
+        // The first token is sampled as soon as the whole prompt has been evaluated.
+        const auto data = llama_perf_context(ctx);
+        printf("\n[Time to First Token]\n");
+        printf("%-28s = %10.2f s (model loading not included)\n", "Waiting time", data.t_p_eval_ms / 1000.0);
+        printf("%-28s = %10d tokens\n", "Prompt length", data.n_p_eval);
+        printf("%-28s = %10.2f tokens/s\n", "Prompt processing speed",
+               data.t_p_eval_ms > 0.0 ? 1000.0 * data.n_p_eval / data.t_p_eval_ms : 0.0);
+    }
 #endif
 
     if (gsmpl) {
