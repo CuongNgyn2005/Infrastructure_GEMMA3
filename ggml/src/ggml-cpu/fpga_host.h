@@ -90,7 +90,10 @@ int fpga_spu_ops_env_enabled(void);
 int fpga_spu_verify_env_enabled(void);
 // 0 = CPU, 1 = SPU single node, 2 = SPU fused RMS_NORM + next MUL. Pure function of the graph and the env.
 int fpga_spu_node_class(const struct ggml_cgraph * g, int node_n);
+// Thread 0, before the first node of a graph: forgets a Q8 result that an aborted graph left in the PL.
+void fpga_spu_graph_begin(void);
 // Thread 0 only. Writes the node's result (the MUL's for class 2) into dst; fatal on any unsupported case.
+// A result that only FPGA matmuls read may stay in the PL as Q8 instead; dst is then not written.
 void fpga_spu_run_node(const struct ggml_cgraph * g, int node_n);
 // Verify mode: thread 0 runs the SPU into a host scratch copy before the CPU computes the node(s),
 // then compares it bit by bit with dst after the CPU compute.

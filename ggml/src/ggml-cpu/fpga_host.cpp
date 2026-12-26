@@ -209,6 +209,7 @@ static constexpr int      VPU_SAFE_RUNTIME_ROWS                 = 256;
 static constexpr int      VPU_DEFAULT_BEATS                     = 128;
 static constexpr uint32_t VPU_MODE_PACKED_Q8                    = 0x00000001;
 static constexpr uint32_t VPU_MODE_P2_TWO_ROW                   = 0x00000010;
+static constexpr uint32_t VPU_MODE_ACT_HELD                     = 0x00000020;  // activation = the Q8 copy SPU holds
 static constexpr uint32_t VPU_FP16_ONE                          = 0x00003C00;
 static constexpr float    VPU_FP16_MAX_FINITE                   = 65504.0f;
 static constexpr uint32_t VPU_CAP_PACKED_Q8                     = 0x00000001;
@@ -501,6 +502,7 @@ typedef struct {
     bool                              weight_prefetched;
     bool                              scale_prefetched;    // SCALE went out in the WEIGHT prefetch chain
     bool                              act_bank_reused;
+    bool                              act_held;    // the PL reads the activation from the Q8 copy SPU holds
     bool                              act_staged;  // activation already written to ACT_BASE
     bool                              p3_split_scale;
     size_t                            scratch_bytes;
@@ -819,6 +821,8 @@ static long long g_p2_pack_offload_finalize_wait_us    = 0;
 static long long g_p2_wait_spin_hits = 0;  // pack_worker_wait returned without sleeping
 static long long g_p2_wait_sleeps    = 0;
 static bool      g_p3_matmul_active                    = false;
+static bool      g_act_held                            = false;  // src1 of the running matmul is held as Q8 in the PL
+static long long g_act_held_jobs                       = 0;
 static long long g_p3_mode_switches                    = 0;
 static long long g_p3_graph_mode_switches_start        = 0;
 
@@ -1204,7 +1208,7 @@ static void fpga_report_ignored_env() {
         "FPGA_P2_RESIDENCY_MB", "FPGA_P2_CYCLE_PHASES", "FPGA_VPU_UIO", "FPGA_DDR_UIO",
         "FPGA_DMA_UIO",         "FPGA_DMA_PROFILE",     "FPGA_TEARDOWN_TRACE",
         "FPGA_BW_REPORT",       "FPGA_DUAL_WEIGHT",     "FPGA_EARLY_LOAD",
-        "FPGA_NEXT_LOAD",
+        "FPGA_NEXT_LOAD",       "FPGA_SPU_HOLD",
     };
     for (char ** entry = environ; entry && *entry; ++entry) {
         if (strncmp(*entry, "FPGA_", 5) != 0) {
@@ -4601,7 +4605,7 @@ static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &                 job,
     }
 
     const long long act_pack0 = now_us();
-    for (int gb = 0; gb < group_blocks; ++gb) {
+    for (int gb = 0; gb < group_blocks && !g_act_held; ++gb) {
         const block_q8_0_t & act = act_group[gb];
         for (int beat = 0; beat < VPU_BLOCK_BEATS; ++beat) {
             const uint32_t word_index = (uint32_t) gb * (uint32_t) VPU_BLOCK_BEATS + (uint32_t) beat;
@@ -5672,7 +5676,8 @@ static bool fpga_submit_q8_tile_job(fpga_tile_job_t & job, fpga_stage_totals_t *
     vpu_select_banks(job.bank, job.bank);
     vpu_wr32(REG_CTRL, CTRL_CLEAR_DONE);
     const uint32_t launch_mode =
-        VPU_MODE_PACKED_Q8 | (g_spu_q8_scale_stream_supported ? VPU_MODE_P2_TWO_ROW : 0U);
+        VPU_MODE_PACKED_Q8 | (g_spu_q8_scale_stream_supported ? VPU_MODE_P2_TWO_ROW : 0U) |
+        (job.act_held ? VPU_MODE_ACT_HELD : 0U);
     configure_vpu(job.rows, job.group_beats, launch_mode);
     vpu_write_tile_descriptor(job, FPGA_SLOT_DMA_FILLING, FPGA_SLOT_FREE, 0x00000101U);
     if (g_p2_init_requested && !fpga_commit_p2_dma_filling_descriptor(job)) {
@@ -6435,7 +6440,8 @@ static bool fpga_early_prepare_job(fpga_tile_job_t & job, fpga_stage_totals_t * 
     }
     vpu_wr32(REG_CTRL, CTRL_CLEAR_DONE);
     const uint32_t launch_mode =
-        VPU_MODE_PACKED_Q8 | (g_spu_q8_scale_stream_supported ? VPU_MODE_P2_TWO_ROW : 0U);
+        VPU_MODE_PACKED_Q8 | (g_spu_q8_scale_stream_supported ? VPU_MODE_P2_TWO_ROW : 0U) |
+        (job.act_held ? VPU_MODE_ACT_HELD : 0U);
     configure_vpu(job.rows, job.group_beats, launch_mode);
     vpu_write_tile_descriptor(job, FPGA_SLOT_DMA_FILLING, FPGA_SLOT_FREE, 0x00000101U);
     if (g_p2_init_requested && !fpga_commit_p2_dma_filling_descriptor(job)) {
@@ -6968,11 +6974,12 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
     const bool overlap_results = g_vpu_descriptor_supported;
     // Both banks retain the same complete decode vector across row tiles.
     // The largest row tile sets the tightest single-group result limit.
-    const bool reuse_act = m == 1 &&
+    // A held activation needs neither the ACT banks nor SCRATCH, for any K group.
+    const bool reuse_act = g_act_held || (m == 1 &&
         n > 0 && nb > 0 && nb <= INT_MAX && g_vpu_max_rows > 0 &&
-        packed_q8_group_blocks_for_rows((int) std::min<int64_t>(g_vpu_max_rows, n), (int) nb) == nb;
-    bool act_bank_valid[2] = { false, false };
-    bool p3_scratch_valid[2] = { false, false };
+        packed_q8_group_blocks_for_rows((int) std::min<int64_t>(g_vpu_max_rows, n), (int) nb) == nb);
+    bool act_bank_valid[2] = { g_act_held, g_act_held };
+    bool p3_scratch_valid[2] = { g_act_held, g_act_held };
     const uint32_t p3_reject_before = g_p3_matmul_active ? vpu_rd32(REG_P3_REJECT_COUNT) : 0U;
     // B's input DMA does not touch A's result window; A is consumed before B is drained.
     static_assert(ACT_END <= SPU_OUT_BASE && WEIGHT_END <= SPU_OUT_BASE &&
@@ -7123,6 +7130,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                 }
                 prepared.weight_bank_reused = m > 1 && weight_bank_loaded[bank];
                 prepared.act_bank_reused = reuse_act && act_bank_valid[bank];
+                prepared.act_held = g_act_held;
                 prepared.p3_scratch_valid = p3_scratch_valid;
                 prepared.dst_rows = decode_dst ? decode_dst + row0 : nullptr;
 
@@ -7166,6 +7174,7 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                         ready.job.scale_bytes <= P3_BANK_BYTES &&
                         prepared.spu_result_bytes <= EARLY_RESULT_SLOT_BYTES) {
                         ready.job.act_bank_reused  = reuse_act && act_bank_valid[ready.job.bank & 1];
+                        ready.job.act_held         = g_act_held;
                         ready.job.p3_scratch_valid = p3_scratch_valid;
                         return fpga_early_load_dma(ready, prepared, &read_ctx, totals, tensor_name, layer_id, k, n, m,
                                                    &last_load_end_us);
@@ -7338,7 +7347,9 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(const struct ggml_tensor *  
                 weight_bank_loaded[bank] = true;
                 act_bank_valid[bank] = reuse_act;
                 if (!reuse_act) p3_scratch_valid[bank] = false;
-                if (prepared.act_bank_reused) {
+                if (prepared.act_held) {
+                    ++g_act_held_jobs;
+                } else if (prepared.act_bank_reused) {
                     ++g_p2_act_bank_reused_jobs;
                     g_p2_act_bank_avoided_bytes += prepared.act_bytes;
                 }
@@ -7432,7 +7443,9 @@ static bool fpga_hw_q8_0_matmul_dma_to_ip(const struct ggml_tensor * src0,
     const bool use_pl_scale_path = g_spu_q8_scale_stream_supported;
 
     const long long quant0 = now_us();
-    if (!ensure_quantized_activation_matrix(src1, m, k, act_blocks_all, tensor_name, layer_id)) {
+    if (g_act_held) {
+        act_blocks_all.resize((size_t) nb);  // the tiles need valid pointers; nothing reads the blocks
+    } else if (!ensure_quantized_activation_matrix(src1, m, k, act_blocks_all, tensor_name, layer_id)) {
         return false;
     }
     if (totals) {
@@ -8133,10 +8146,14 @@ static void fpga_spu_mmio_bench(void) {
     }
 }
 
+static bool fpga_node_runs_on_fpga(const struct ggml_tensor * node);
+
 // ===== TASK P1 SPU begin =====
 // RMSNorm(+MUL), RoPE NEOX, Softmax and GEGLU on PL SPU in fp32 (RTL contract TASK_exp1 §3).
 // Thread 0 runs every call under g_mutex, in RTL §3.5 order: stream gate, data writes, MODE/LEN/AUX,
 // CTRL=1, poll, OUT readback, CTRL=2. Every unsupported case is fatal; there is no CPU fallback.
+// TASK X: GEGLU_Q8 and RMSNORM_Q8 also keep the result as Q8 in the PL. When every user is an FPGA matmul, OUT is
+// not read and those matmuls run with VPU MODE bit 5. The PL holds one result until the next Q8 command.
 static constexpr uint32_t SPU_IN_BASE             = 0x00300000;
 static constexpr uint32_t SPU_INB_BASE           = 0x00400000;
 static constexpr uint32_t SPU_OPS_OUT_BASE           = 0x00410000;
@@ -8151,17 +8168,24 @@ static constexpr uint32_t REG_SPU_AUX1            = 0x000000E4;
 static constexpr uint32_t REG_SPU_AUX2            = 0x000000E8;
 static constexpr uint32_t REG_SPU_AUX3            = 0x000000EC;
 static constexpr uint32_t SPU_CAP_FP32_SCALAR     = 0x00004000;
+static constexpr uint32_t SPU_CAP_Q8_HOLD         = 0x00008000;  // GEGLU_Q8, RMSNORM_Q8 and VPU MODE bit 5
 static constexpr uint8_t  SPU_MODE_RMSNORM_MUL   = 0x10;
 static constexpr uint8_t  SPU_MODE_ROPE_NEOX     = 0x11;
 static constexpr uint8_t  SPU_MODE_SOFTMAX       = 0x12;
 static constexpr uint8_t  SPU_MODE_GEGLU         = 0x13;
-static constexpr int      SPU_MODE_COUNT         = 4;
+static constexpr uint8_t  SPU_MODE_GEGLU_Q8      = 0x14;
+static constexpr uint8_t  SPU_MODE_RMSNORM_Q8    = 0x15;  // one row only
+static constexpr int      SPU_VERIFY_COUNT       = 4;     // modes that verify runs: 0x10-0x13
+static constexpr int      SPU_MODE_COUNT         = 6;
 static constexpr size_t   SPU_MAX_ELEMS          = 16384;
+static constexpr int64_t  SPU_HOLD_MAX_ELEMS     = 8192;
 static constexpr int64_t  SPU_ROPE_MAX_DIM       = 256;
 static constexpr int64_t  SPU_SOFTMAX_MAX_N      = 4096;
 static constexpr size_t   SPU_GELU_BYTES         = 65536U * sizeof(uint16_t);
 static constexpr uint32_t SPU_CTRL_DONE          = 1U << 1;
 static constexpr uint32_t SPU_CTRL_ERROR         = 1U << 2;
+static constexpr uint32_t SPU_CTRL_HOLD_VALID    = 1U << 16;  // after a Q8 command exactly one of these two is set
+static constexpr uint32_t SPU_CTRL_HOLD_BAD      = 1U << 17;  // Q8 not usable (NaN/Inf, scale range); OUT is right
 static constexpr uint32_t SPU_STREAM_P3_LOCK     = 1U << 5;  // SPU_STREAM_STATUS bit 5: P3 bank lock valid
 static constexpr long long SPU_TIMEOUT_US        = 100000;
 static constexpr int      SPU_VERIFY_LOG_MAX     = 5;
@@ -8184,8 +8208,10 @@ struct spu_env_t {
     int  ops;        // FPGA_SPU_OPS: unset or "1" = 1, "0" = 0
     int  verify;     // FPGA_SPU_VERIFY=1, only with ops
     int  rope_form;  // FPGA_SPU_ROPE_FORM 0/1/2, default 1
+    int  hold;       // FPGA_SPU_HOLD: unset or "1" = 1, "0" = 0
     bool bad_ops;
     bool bad_form;
+    bool bad_hold;
 };
 
 static const spu_env_t & spu_env(void) {
@@ -8209,6 +8235,9 @@ static const spu_env_t & spu_env(void) {
                 e.bad_form = true;
             }
         }
+        const char * hold = getenv("FPGA_SPU_HOLD");
+        e.hold            = hold == nullptr || strcmp(hold, "0") != 0 ? 1 : 0;
+        e.bad_hold        = hold != nullptr && strcmp(hold, "0") != 0 && strcmp(hold, "1") != 0;
         return e;
     }();
     return env;
@@ -8254,7 +8283,13 @@ static long long           g_spu_decode_calls = 0;
 static long long           g_spu_rope_writes  = 0;
 static spu_rope_slot_t    g_spu_rope_slots[2];
 static uint64_t            g_spu_rope_tick    = 0;
-static spu_verify_stats_t g_spu_verify[SPU_MODE_COUNT];
+static bool                g_spu_hold_enabled = false;    // set by fpga_spu_ops_init
+static const ggml_tensor * g_spu_hold_tensor  = nullptr;  // the result the PL holds as Q8
+static int                 g_spu_hold_uses    = 0;        // matmuls that still have to read it; 0 = no hold
+static long long           g_spu_hold_ops     = 0;
+static long long           g_spu_hold_bad     = 0;
+static long long           g_spu_hold_dropped = 0;
+static spu_verify_stats_t g_spu_verify[SPU_VERIFY_COUNT];
 static std::vector<uint8_t> g_spu_verify_buf;
 alignas(64) static float   g_spu_in[SPU_MAX_ELEMS];
 alignas(64) static float   g_spu_inb[SPU_MAX_ELEMS];
@@ -8268,6 +8303,8 @@ static const char * spu_mode_name(uint8_t mode) {
         case SPU_MODE_ROPE_NEOX:   return "ROPE_NEOX";
         case SPU_MODE_SOFTMAX:     return "SOFTMAX";
         case SPU_MODE_GEGLU:       return "GEGLU";
+        case SPU_MODE_GEGLU_Q8:    return "GEGLU_Q8";
+        case SPU_MODE_RMSNORM_Q8:  return "RMSNORM_Q8";
         default:                    return "UNKNOWN";
     }
 }
@@ -8291,6 +8328,9 @@ static void fpga_spu_ops_init(uint32_t spu_caps) {
     if (env.bad_form) {
         fpga_fatal("FPGA_SPU_ROPE_FORM must be 0, 1 or 2");
     }
+    if (env.bad_hold) {
+        fpga_fatal("FPGA_SPU_HOLD must be 0 or 1");
+    }
     const char * read = getenv("FPGA_SPU_READ");
     if (read == nullptr || strcmp(read, "mmio") == 0) {
         g_spu_read_zdma = false;
@@ -8299,10 +8339,15 @@ static void fpga_spu_ops_init(uint32_t spu_caps) {
     } else {
         fpga_fatal("FPGA_SPU_READ must be mmio or zdma (got '%s')", read);
     }
+    // Verify mode and FPGA_OP_DUMP read every result from DDR, so nothing may stay in the PL.
+    const char * dump  = getenv("FPGA_OP_DUMP");
+    g_spu_hold_enabled = env.ops != 0 && env.hold != 0 && env.verify == 0 && (dump == nullptr || dump[0] == '\0') &&
+                         (spu_caps & SPU_CAP_Q8_HOLD) != 0U;
     fpga_log_line(true, "SPU_OPS_INIT", true,
-                  "enabled=%d rope_form=%d verify=%d spu_caps=0x%08x vpu_mapped=0x%zx read=%s zdma_min_bytes=%zu",
+                  "enabled=%d rope_form=%d verify=%d spu_caps=0x%08x vpu_mapped=0x%zx read=%s zdma_min_bytes=%zu "
+                  "q8_hold=%d",
                   env.ops, env.rope_form, env.verify, spu_caps, g_vpu_map_size, g_spu_read_zdma ? "zdma" : "mmio",
-                  SPU_ZDMA_MIN_BYTES);
+                  SPU_ZDMA_MIN_BYTES, g_spu_hold_enabled ? 1 : 0);
     if (env.ops == 0) {
         return;
     }
@@ -8380,7 +8425,8 @@ static bool spu_read_out(uint8_t mode, float * dst, size_t n) {
 
 // RTL §3.5 steps 3-7: MODE/LEN/AUX, CTRL=1, poll done/error, OUT readback into g_spu_out, CTRL=2.
 // Error 5 STREAM_BUSY is a contract bug: always fatal, never retried.
-static void spu_run(uint8_t mode, uint32_t len, uint32_t aux0, uint32_t aux1, uint32_t aux2, uint32_t aux3,
+// Returns true when a Q8 mode left a usable copy in the PL; OUT is then not read.
+static bool spu_run(uint8_t mode, uint32_t len, uint32_t aux0, uint32_t aux1, uint32_t aux2, uint32_t aux3,
                      size_t out_n) {
     vpu_wr32(REG_SPU_MODE, mode);
     vpu_wr32(REG_SPU_LEN, len);
@@ -8411,16 +8457,31 @@ static void spu_run(uint8_t mode, uint32_t len, uint32_t aux0, uint32_t aux1, ui
                    status);
     }
     mmio_fence();
-    const long long     r0   = monotonic_now_us();
-    const bool          zdma = spu_read_out(mode, g_spu_out, out_n);
-    spu_mode_stats_t & st   = g_spu_stats[mode - SPU_MODE_RMSNORM_MUL];
-    st.read_us += monotonic_now_us() - r0;
-    if (zdma) {
-        st.zdma_reads++;
-    } else {
-        st.mmio_reads++;
+    // The other modes leave the hold bits as an older Q8 command set them.
+    bool held = false;
+    if (mode == SPU_MODE_GEGLU_Q8 || mode == SPU_MODE_RMSNORM_Q8) {
+        const uint32_t hold = status & (SPU_CTRL_HOLD_VALID | SPU_CTRL_HOLD_BAD);
+        if (hold != SPU_CTRL_HOLD_VALID && hold != SPU_CTRL_HOLD_BAD) {
+            ++g_spu_errors;
+            fpga_fatal("SPU mode=%s len=%u: hold bits 16/17 not exclusive after DONE, ctrl=0x%08x",
+                       spu_mode_name(mode), len, status);
+        }
+        held = hold == SPU_CTRL_HOLD_VALID;
+        ++(held ? g_spu_hold_ops : g_spu_hold_bad);
+    }
+    if (!held) {
+        const long long     r0   = monotonic_now_us();
+        const bool          zdma = spu_read_out(mode, g_spu_out, out_n);
+        spu_mode_stats_t & st   = g_spu_stats[mode - SPU_MODE_RMSNORM_MUL];
+        st.read_us += monotonic_now_us() - r0;
+        if (zdma) {
+            st.zdma_reads++;
+        } else {
+            st.mmio_reads++;
+        }
     }
     vpu_wr32(REG_SPU_CTRL, CTRL_CLEAR_DONE);
+    return held;
 }
 
 struct spu_call_t {
@@ -8444,7 +8505,8 @@ static size_t spu_store_bytes(size_t bytes) {
     return (bytes + SPU_STORE_ALIGN - 1U) & ~(SPU_STORE_ALIGN - 1U);
 }
 
-static void spu_call(const spu_call_t & c, bool decode) {
+// Returns true when the result stays in the PL; g_spu_out is then not written.
+static bool spu_call(const spu_call_t & c, bool decode) {
     const long long t0 = monotonic_now_us();
     spu_wait_quiescent(c.mode);
     long long    in_bytes  = 0;
@@ -8467,15 +8529,18 @@ static void spu_call(const spu_call_t & c, bool decode) {
         in_bytes += (long long) ((size_t) c.len * sizeof(float));
         ++g_spu_rope_writes;
     }
-    spu_run(c.mode, c.len, c.aux0, c.aux1, c.aux2, c.aux3, c.out_n);
+    const bool held = spu_run(c.mode, c.len, c.aux0, c.aux1, c.aux2, c.aux3, c.out_n);
     spu_mode_stats_t & st = g_spu_stats[c.mode - SPU_MODE_RMSNORM_MUL];
     st.calls++;
     st.us += monotonic_now_us() - t0;
     st.in_bytes += in_bytes;
-    st.out_bytes += (long long) (c.out_n * sizeof(float));
+    if (!held) {
+        st.out_bytes += (long long) (c.out_n * sizeof(float));
+    }
     if (decode) {
         ++g_spu_decode_calls;
     }
+    return held;
 }
 
 static inline uint32_t spu_f32_bits(float v) {
@@ -8539,6 +8604,56 @@ extern "C" int fpga_spu_node_class(const struct ggml_cgraph * g, int node_n) {
     }
 }
 
+// How many matmuls read g->nodes[out_n] when all its users are FPGA matmuls that can take the held copy, else 0.
+static int spu_hold_users(const ggml_cgraph * g, int out_n) {
+    const ggml_tensor * t = g->nodes[out_n];
+    if (!g_spu_hold_enabled || g_spu_hold_uses > 0 || g->use_counts == nullptr || g->visited_hash_set.size == 0 ||
+        ggml_nelements(t) != t->ne[0] || t->ne[0] > SPU_HOLD_MAX_ELEMS) {
+        return 0;
+    }
+    int uses = 0;
+    for (int i = out_n + 1; i < g->n_nodes; ++i) {
+        const ggml_tensor * node = g->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (node->src[s] != t) {
+                continue;
+            }
+            if (s != 1 || !fpga_node_runs_on_fpga(node)) {
+                return 0;
+            }
+            // Also false for a graph output, a view, and a user outside this graph view.
+            if (ggml_node_has_n_uses(g, out_n, ++uses)) {
+                return uses;
+            }
+        }
+    }
+    return 0;
+}
+
+// For the matmul about to run: true when the PL holds its src1. One use is taken.
+static bool spu_hold_take(const ggml_tensor * src1) {
+    if (g_spu_hold_uses == 0 || src1 != g_spu_hold_tensor) {
+        return false;
+    }
+    --g_spu_hold_uses;
+    return true;
+}
+
+// For a matmul that runs on the CPU: a held src1 was never written to DDR.
+static void spu_hold_forbid_cpu(const ggml_tensor * src1) {
+    if (g_spu_hold_uses > 0 && src1 == g_spu_hold_tensor) {
+        fpga_fatal("SPU hold: %s is only in the PL but its matmul runs on the CPU", src1->name);
+    }
+}
+
+// An aborted graph can leave a hold behind, and this graph may place another tensor at the same address.
+extern "C" void fpga_spu_graph_begin(void) {
+    if (g_spu_hold_uses > 0) {
+        ++g_spu_hold_dropped;
+        g_spu_hold_uses = 0;
+    }
+}
+
 // Same rule as the TASK P0 profile: decode when the first RMS_NORM has one row.
 static bool spu_graph_is_decode(const ggml_cgraph * g) {
     for (int i = 0; i < g->n_nodes; ++i) {
@@ -8550,7 +8665,8 @@ static bool spu_graph_is_decode(const ggml_cgraph * g) {
 }
 
 // RMS_NORM, fused with the next MUL(rms, w) when fused. out_base: base address the out tensor's rows go to.
-static void spu_rms_norm(const ggml_tensor * rms, const ggml_tensor * mul, uint8_t * out_base, bool decode) {
+// q8 (one row only): ask the PL to hold the result; returns true when it does and out_base was not written.
+static bool spu_rms_norm(const ggml_tensor * rms, const ggml_tensor * mul, uint8_t * out_base, bool decode, bool q8) {
     const ggml_tensor * src = rms->src[0];
     const ggml_tensor * out = mul != nullptr ? mul : rms;
     spu_require_f32_rows(src, "RMS_NORM", "src0");
@@ -8578,7 +8694,7 @@ static void spu_rms_norm(const ggml_tensor * rms, const ggml_tensor * mul, uint8
             memcpy(g_spu_in + r * n, src_base + spu_row_off(src, r0 + r), (size_t) n * sizeof(float));
         }
         spu_call_t c{};
-        c.mode     = SPU_MODE_RMSNORM_MUL;
+        c.mode     = q8 ? SPU_MODE_RMSNORM_Q8 : SPU_MODE_RMSNORM_MUL;
         c.len      = (uint32_t) n;
         c.aux0     = spu_f32_bits(eps);
         c.aux1     = (uint32_t) nr;
@@ -8586,11 +8702,14 @@ static void spu_rms_norm(const ggml_tensor * rms, const ggml_tensor * mul, uint8
         c.inb_n    = (size_t) n;
         c.rope_set = -1;
         c.out_n    = (size_t) (nr * n);
-        spu_call(c, decode);
+        if (spu_call(c, decode)) {
+            return true;
+        }
         for (int64_t r = 0; r < nr; ++r) {
             memcpy(out_base + spu_row_off(out, r0 + r), g_spu_out + r * n, (size_t) n * sizeof(float));
         }
     }
+    return false;
 }
 
 // Two ROPE table sets. Key: pos, all op_params words and the freq_factors (src2) pointer.
@@ -8789,7 +8908,8 @@ static void spu_gelu_table_load(void) {
                   monotonic_now_us() - t0);
 }
 
-static void spu_geglu(const ggml_tensor * node, uint8_t * out_base, bool decode) {
+// q8: as in spu_rms_norm.
+static bool spu_geglu(const ggml_tensor * node, uint8_t * out_base, bool decode, bool q8) {
     const ggml_tensor * a = node->src[0];
     const ggml_tensor * b = node->src[1];
     if (ggml_get_glu_op(node) != GGML_GLU_OP_GEGLU) {
@@ -8819,15 +8939,18 @@ static void spu_geglu(const ggml_tensor * node, uint8_t * out_base, bool decode)
         memcpy(g_spu_in, pa + e0, (size_t) ne * sizeof(float));
         memcpy(g_spu_inb, pb + e0, (size_t) ne * sizeof(float));
         spu_call_t c{};
-        c.mode     = SPU_MODE_GEGLU;
+        c.mode     = q8 ? SPU_MODE_GEGLU_Q8 : SPU_MODE_GEGLU;
         c.len      = (uint32_t) ne;
         c.in_n     = (size_t) ne;
         c.inb_n    = (size_t) ne;
         c.rope_set = -1;
         c.out_n    = (size_t) ne;
-        spu_call(c, decode);
+        if (spu_call(c, decode)) {
+            return true;
+        }
         memcpy(po + e0, g_spu_out, (size_t) ne * sizeof(float));
     }
+    return false;
 }
 
 // The tensor the SPU result lands in: the MUL for a fused RMS_NORM, else the node.
@@ -8836,17 +8959,19 @@ static const ggml_tensor * spu_out_tensor(const ggml_cgraph * g, int node_n, int
 }
 
 // out_base: dst data (normal run) or the verify scratch copy (same byte layout as the out tensor).
-static void spu_dispatch(const ggml_cgraph * g, int node_n, int cls, uint8_t * out_base) {
+// hold_users > 0: that many matmuls can read the result from the PL.
+static void spu_dispatch(const ggml_cgraph * g, int node_n, int cls, uint8_t * out_base, int hold_users) {
     if (!g_spu_ready) {
         fpga_fatal("SPU op %s requested (FPGA_SPU_OPS=1) but SPU is not initialized",
                    ggml_op_name(g->nodes[node_n]->op));
     }
     const ggml_tensor * node   = g->nodes[node_n];
     const bool          decode = spu_graph_is_decode(g);
+    bool                held   = false;
     pthread_mutex_lock(&g_mutex);
     switch (node->op) {
         case GGML_OP_RMS_NORM:
-            spu_rms_norm(node, cls == 2 ? g->nodes[node_n + 1] : nullptr, out_base, decode);
+            held = spu_rms_norm(node, cls == 2 ? g->nodes[node_n + 1] : nullptr, out_base, decode, hold_users > 0);
             break;
         case GGML_OP_ROPE:
             spu_rope(node, out_base, decode);
@@ -8855,7 +8980,7 @@ static void spu_dispatch(const ggml_cgraph * g, int node_n, int cls, uint8_t * o
             spu_soft_max(node, out_base, decode);
             break;
         case GGML_OP_GLU:
-            spu_geglu(node, out_base, decode);
+            held = spu_geglu(node, out_base, decode, hold_users > 0);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
             fpga_fatal("SPU: FLASH_ATTN_EXT would run softmax on the CPU; run with -fa off or set FPGA_SPU_OPS=0");
@@ -8868,12 +8993,17 @@ static void spu_dispatch(const ggml_cgraph * g, int node_n, int cls, uint8_t * o
             fpga_fatal("SPU: op %s has no SPU mapping", ggml_op_name(node->op));
             break;
     }
+    if (held) {
+        g_spu_hold_tensor = spu_out_tensor(g, node_n, cls);
+        g_spu_hold_uses   = hold_users;
+    }
     pthread_mutex_unlock(&g_mutex);
 }
 
 extern "C" void fpga_spu_run_node(const struct ggml_cgraph * g, int node_n) {
     const int cls = fpga_spu_node_class(g, node_n);
-    spu_dispatch(g, node_n, cls, static_cast<uint8_t *>(spu_out_tensor(g, node_n, cls)->data));
+    spu_dispatch(g, node_n, cls, static_cast<uint8_t *>(spu_out_tensor(g, node_n, cls)->data),
+                 spu_hold_users(g, cls == 2 ? node_n + 1 : node_n));
 }
 
 static int spu_verify_index(const ggml_tensor * node) {
@@ -8889,7 +9019,7 @@ extern "C" void fpga_spu_verify_begin(const struct ggml_cgraph * g, int node_n) 
     const int           cls = fpga_spu_node_class(g, node_n);
     const ggml_tensor * out = spu_out_tensor(g, node_n, cls);
     g_spu_verify_buf.assign(ggml_nbytes(out), 0);
-    spu_dispatch(g, node_n, cls, g_spu_verify_buf.data());
+    spu_dispatch(g, node_n, cls, g_spu_verify_buf.data(), 0);
 }
 
 // After every thread computed the node(s) on the CPU: compare dst with the SPU copy, bit by bit.
@@ -8931,6 +9061,9 @@ static void fpga_spu_ops_log(long long decode_tokens) {
     long long total = 0;
     for (int m = 0; m < SPU_MODE_COUNT; ++m) {
         const spu_mode_stats_t & st = g_spu_stats[m];
+        if (m >= SPU_VERIFY_COUNT && st.calls == 0) {
+            continue;  // Q8 modes not used in this run
+        }
         total += st.calls;
         char extra[48] = "";
         if (m + SPU_MODE_RMSNORM_MUL == SPU_MODE_ROPE_NEOX) {
@@ -8946,8 +9079,12 @@ static void fpga_spu_ops_log(long long decode_tokens) {
     fpga_log_line(true, "SPU_OPS", true, "total_calls=%lld decode_calls=%lld calls_per_decode_token=%.1f errors=%lld",
                   total, g_spu_decode_calls,
                   decode_tokens > 0 ? (double) g_spu_decode_calls / (double) decode_tokens : 0.0, g_spu_errors);
+    if (g_spu_hold_enabled) {
+        fpga_log_line(true, "SPU_HOLD", true, "held=%lld bad=%lld dropped=%lld", g_spu_hold_ops, g_spu_hold_bad,
+                      g_spu_hold_dropped);
+    }
     if (spu_env().verify != 0) {
-        for (int m = 0; m < SPU_MODE_COUNT; ++m) {
+        for (int m = 0; m < SPU_VERIFY_COUNT; ++m) {
             fpga_log_line(true, "SPU_VERIFY", true, "op=%s compared=%lld mismatches=%lld",
                           spu_mode_name((uint8_t) (SPU_MODE_RMSNORM_MUL + m)), g_spu_verify[m].compared,
                           g_spu_verify[m].mismatches);
@@ -9337,9 +9474,9 @@ void fpga_cleanup(void) {
     }
     g_cleanup_done = true;
     fpga_log_line(true, "P2_ACT_BANK_REUSE", true,
-                  "reused_jobs=%llu avoided_bytes=%llu",
+                  "reused_jobs=%llu avoided_bytes=%llu held_jobs=%lld",
                   (unsigned long long) g_p2_act_bank_reused_jobs,
-                  (unsigned long long) g_p2_act_bank_avoided_bytes);
+                  (unsigned long long) g_p2_act_bank_avoided_bytes, g_act_held_jobs);
     LOGPROOF(
         "Bắt đầu dọn dẹp tài nguyên\n"
         "  Thời điểm trong vòng đời = trước khi giải phóng backend | DDR đã ánh xạ = %d | VPU đã ánh xạ = %d | DMA đã ánh xạ = %d",
@@ -9683,6 +9820,18 @@ static bool should_bypass_vocab_projection_to_cpu(const char * tensor_name, int6
     return m == 1 && k > 0 && n >= g_vocab_projection_min_n;
 }
 
+// True for a MUL_MAT that fpga_try_matmul_extended() runs on the FPGA.
+static bool fpga_node_runs_on_fpga(const struct ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const struct ggml_tensor * const src0 = node->src[0];
+    const struct ggml_tensor * const src1 = node->src[1];
+    return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+           strncmp(src0->name, "cache_k", 7) != 0 && strncmp(src0->name, "cache_v", 7) != 0 &&
+           !should_bypass_vocab_projection_to_cpu(src0->name, src0->ne[0], src0->ne[1], src1->ne[1]);
+}
+
 // Thread 0, before a MUL_MAT node runs: remembers the weight of the next matmul of this graph that the FPGA
 // will run, if that one has a single column.
 extern "C" void fpga_hint_next_matmul(const struct ggml_cgraph * g, int node_n) {
@@ -9692,18 +9841,11 @@ extern "C" void fpga_hint_next_matmul(const struct ggml_cgraph * g, int node_n) 
     }
     for (int i = node_n + 1; i < g->n_nodes; ++i) {
         const struct ggml_tensor * const node = g->nodes[i];
-        if (node->op != GGML_OP_MUL_MAT) {
+        if (!fpga_node_runs_on_fpga(node)) {
             continue;
         }
-        const struct ggml_tensor * const src0 = node->src[0];
-        const struct ggml_tensor * const src1 = node->src[1];
-        if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
-            strncmp(src0->name, "cache_k", 7) == 0 || strncmp(src0->name, "cache_v", 7) == 0 ||
-            should_bypass_vocab_projection_to_cpu(src0->name, src0->ne[0], src0->ne[1], src1->ne[1])) {
-            continue;  // runs on the CPU
-        }
-        if (src1->ne[1] == 1) {
-            g_next_src0 = src0;
+        if (node->src[1]->ne[1] == 1) {
+            g_next_src0 = node->src[0];
         }
         return;
     }
@@ -9723,6 +9865,7 @@ extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,
     const int64_t probe_m            = src1 ? src1->ne[1] : 0;
     if (is_attention) {
         if (ith == 0) {
+            spu_hold_forbid_cpu(src1);
             pthread_mutex_lock(&g_mutex);
             g_attention_bypass_count++;
             if (g_attention_bypass_count == 1) {
@@ -9745,6 +9888,7 @@ extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,
 
     if (should_bypass_vocab_projection_to_cpu(tensor_name, probe_k, probe_n, probe_m)) {
         if (ith == 0) {
+            spu_hold_forbid_cpu(src1);
             if (q8_f32_f32_candidate) {
                 g_q8_intentional_cpu_bypass_calls.fetch_add(1, std::memory_order_relaxed);
             }
@@ -9807,7 +9951,9 @@ extern "C" int fpga_try_matmul_extended(const struct ggml_tensor * src0,
     fpga_stage_totals_t totals                  = {};
 
     const long long t0 = now_us();
+    g_act_held = spu_hold_take(src1);
     const bool hw_ok = fpga_hw_q8_0_matmul_dma_to_ip(src0, src1, dst, &totals, tensor_name, effective_layer_id);
+    g_act_held = false;
     const long long t1 = now_us();
     if (!hw_ok) {
         pthread_mutex_unlock(&g_mutex);

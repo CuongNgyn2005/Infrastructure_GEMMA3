@@ -10,6 +10,8 @@ Checks:
 - SOFT_MAX: max ulp and mismatch count (x86 expf is not the NEON form); fail above 2 ulp, on a wrong 0 position
   or on any NaN.
 - Verify mode keeps the CPU output and reports per-op mismatches; fatal cases abort with their message.
+- TASK X: graphs whose RMS_NORM or GEGLU result only feeds FPGA matmuls keep it in the PL. The matmul entry point is
+  the production one; a CPU dot product stands in for the matmul core. Outputs equal those of FPGA_SPU_OPS=0.
 Needs build_mem_linux (USE_FPGA=ON) built from this tree."""
 
 import os
@@ -60,13 +62,13 @@ END = "// ===== TASK P1 SPU end ====="
 assert SOURCE.count(BEGIN) == 1 and SOURCE.count(END) == 1
 BLOCK = SOURCE[SOURCE.index(BEGIN):SOURCE.index(END) + len(END)] + "\n"
 # RTL section 3.5 call order: gate, data writes, MODE/LEN/AUX, fence, CTRL=1, poll, OUT readback, CTRL=2.
-call_src = definition("static void spu_call(", BLOCK)
+call_src = definition("static bool spu_call(", BLOCK)
 ordered_index(call_src, ["spu_wait_quiescent(c.mode)", "g_vpu + SPU_IN_BASE", "g_vpu + SPU_INB_BASE",
                          "g_vpu + SPU_MASK_BASE", "g_vpu + SPU_ROPE_BASE", "spu_run("])
-run_src = definition("static void spu_run(", BLOCK)
+run_src = definition("static bool spu_run(", BLOCK)
 ordered_index(run_src, ["REG_SPU_MODE", "REG_SPU_LEN", "REG_SPU_AUX0", "REG_SPU_AUX3", "mmio_fence();",
-                        "REG_SPU_CTRL, CTRL_START", "SPU_CTRL_ERROR", "spu_read_out(mode, g_spu_out",
-                        "st.read_us +=", "REG_SPU_CTRL, CTRL_CLEAR_DONE"])
+                        "REG_SPU_CTRL, CTRL_START", "SPU_CTRL_ERROR", "SPU_CTRL_HOLD_VALID | SPU_CTRL_HOLD_BAD",
+                        "spu_read_out(mode, g_spu_out", "st.read_us +=", "REG_SPU_CTRL, CTRL_CLEAR_DONE"])
 assert "retry" not in run_src.lower().replace("never retried", "")
 # TASK P1b OUT readback: one CTRL2.EN read, then the copy, then ldp from the DDR staging; every failure is fatal.
 read_src = definition("static bool spu_read_out(", BLOCK)
@@ -95,9 +97,10 @@ ordered_index(init, ["fpga_env_info_log();", "fpga_spu_ops_init(spu_caps);", "fp
 cleanup = definition("void fpga_cleanup(void)")
 ordered_index(cleanup, ["fpga_op_profile_get(", "fpga_spu_ops_log(g_fpga_perf_decode.decode_tokens);"])
 # ggml-cpu.c: the class is computed in every thread; only thread 0 runs the SPU; the fused MUL index is skipped
-# before the abort check.
+# before the abort check. A hold left by an aborted graph is dropped before the first node.
 loop = definition("static thread_ret_t ggml_graph_compute_thread(void * data)", CPU_C)
-ordered_index(loop, ["fpga_spu_cls = fpga_spu_node_class(cgraph, node_n);", "} else if (state->ith == 0) {",
+ordered_index(loop, ["fpga_spu_graph_begin();", "for (int node_n = 0;",
+                     "fpga_spu_cls = fpga_spu_node_class(cgraph, node_n);", "} else if (state->ith == 0) {",
                      "fpga_spu_run_node(cgraph, node_n);", "node_n++;", "cplan->abort_callback("])
 assert "g_fpga_spu_ops_on    = fpga_spu_ops_env_enabled() != 0;" in CPU_C
 
@@ -106,12 +109,14 @@ PRELUDE = r'''
 #include <time.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -120,10 +125,12 @@ PRELUDE = r'''
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "fpga_host.h"
+#include "quants.h"
 '''
 
 MOCK = r'''
 static constexpr uint32_t SPU_CAPS_BOARD = 0x10007F01U;  // RTL section 3.2 expected value, FP32_SCALAR set
+static uint32_t            g_spu_caps     = SPU_CAPS_BOARD;  // bit 15 as well when the bitstream has the Q8 modes
 alignas(64) static uint8_t g_mem[VPU_MAP_BYTES];
 static volatile uint8_t *  g_vpu          = g_mem;
 static size_t              g_vpu_map_size = VPU_MAP_BYTES;
@@ -230,6 +237,16 @@ struct reg_model_t {
 };
 static reg_model_t R = {};
 
+// Q8_0 copy of the last GEGLU_Q8/RMSNORM_Q8 result (RTL contract TASK_geglu_q8_rmsnorm section 3).
+struct hold_model_t {
+    uint32_t                report = 1U << 16;  // what a Q8 command reports: bit 16 valid, bit 17 bad
+    uint32_t                status = 0;         // CTRL bits 16/17; plain modes leave them as they are
+    std::vector<block_q8_0> act;
+    long long               matmuls = 0;        // run by the stand-in for the matmul core
+    long long               held    = 0;        // of these with MODE bit 5
+};
+static hold_model_t H;
+
 static void spu_emulate(void);
 
 static uint32_t vpu_rd32(uint32_t off) {
@@ -242,7 +259,7 @@ static uint32_t vpu_rd32(uint32_t off) {
             }
             R.gate_open_seen = true;
             return SPU_STREAM_STATUS_QUIESCENT;
-        case REG_SPU_CTRL: return R.ctrl;
+        case REG_SPU_CTRL: return R.ctrl | H.status;
         case 0xC0: return R.mode;
         case 0xD0: return R.len;
         case 0xE0: case 0xE4: case 0xE8: case 0xEC: return R.aux[(off - 0xE0) / 4];
@@ -342,8 +359,16 @@ static bool emu_check(uint32_t n, uint32_t rows, uint32_t mult, uint32_t max_n) 
 }
 
 static void spu_emulate(void) {
-    const uint32_t n = R.len;
-    switch (R.mode) {
+    const uint32_t n    = R.len;
+    uint32_t       mode = R.mode;
+    const bool     q8   = (mode == 0x14 || mode == 0x15) && (g_spu_caps & 0x8000U) != 0U;
+    if (q8) {
+        if (n % 32 != 0 || n > 8192 || (mode == 0x15 && R.aux[1] != 1U)) { R.ctrl = (2U << 8) | 4U; return; }
+        mode     = mode == 0x14 ? 0x13 : 0x10;
+        H.status = 0;
+        H.act.clear();
+    }
+    switch (mode) {
         case 0x10: {
             const uint32_t rows = R.aux[1];
             if (!emu_check(n, rows, 4, 16384)) return;
@@ -450,21 +475,64 @@ static void spu_emulate(void) {
             return;
     }
     R.ctrl = 2U;
+    if (q8) {
+        H.status = H.report;
+        if (H.report == 1U << 16) {
+            H.act.resize(n / 32);
+            quantize_row_q8_0(reinterpret_cast<const float *>(g_mem + 0x00410000), H.act.data(), n);
+        }
+    }
 }
 '''
 
 STUBS = r'''
 // ----- fpga_host.cpp entry points that ggml-cpu.c calls -----
 extern "C" int fpga_init(void) {
-    fpga_spu_ops_init(SPU_CAPS_BOARD);
+    fpga_spu_ops_init(g_spu_caps);
     return 0;
 }
 extern "C" void fpga_cleanup(void) {}
 extern "C" int fpga_get_sequence_position(void) { return 0; }
-extern "C" int fpga_try_matmul_extended(const struct ggml_tensor *, const struct ggml_tensor *,
-                                        const struct ggml_tensor *, int, int, int, int) {
-    harness_fail("no MUL_MAT expected in these graphs");
-    return 0;
+
+// ----- what the production fpga_try_matmul_extended() uses -----
+static std::atomic<long long> g_matmul_hook_calls{ 0 };
+static std::atomic<long long> g_q8_candidate_calls{ 0 };
+static std::atomic<long long> g_q8_intentional_cpu_bypass_calls{ 0 };
+static std::atomic<long long> g_q8_unavailable_cpu_fallback_calls{ 0 };
+static long long g_fpga_count = 0, g_fpga_vpu_runs = 0, g_reject_count = 0, g_weight_cache_misses = 0;
+static long long g_vocab_projection_bypass_count = 0, g_vocab_tail_start_us = 0, g_attention_bypass_count = 0;
+static int       g_packed_q8_supported = 1;
+static bool      g_act_held            = false;
+static bool vpu_is_mapped(void) { return true; }
+static bool ddr_is_mapped(void) { return true; }
+static long long now_us(void) { return monotonic_now_us(); }
+static void fpga_token_timing_begin(int, int64_t) {}
+static void fpga_token_timing_accumulate(const fpga_stage_totals_t &, long long, const char *) {}
+
+// Stands in for the PL matmul. With g_act_held the activation is the copy SPU holds, never src1->data.
+static bool fpga_hw_q8_0_matmul_dma_to_ip(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+                                          fpga_stage_totals_t *, const char *, int) {
+    const int64_t           k = src0->ne[0];
+    std::vector<block_q8_0> act((size_t) (k / QK8_0));
+    if (g_act_held && (src1->ne[1] != 1 || H.status != 1U << 16 || H.act.size() != act.size())) {
+        harness_fail("held matmul without a usable hold");
+    }
+    for (int64_t j = 0; j < src1->ne[1]; ++j) {
+        if (g_act_held) {
+            act = H.act;
+        } else {
+            const char * x = static_cast<const char *>(src1->data) + j * src1->nb[1];
+            quantize_row_q8_0(reinterpret_cast<const float *>(x), act.data(), k);
+        }
+        float * y = reinterpret_cast<float *>(static_cast<char *>(dst->data) + j * dst->nb[1]);
+        for (int64_t r = 0; r < src0->ne[1]; ++r) {
+            ggml_vec_dot_q8_0_q8_0((int) k, y + r, 0, static_cast<const char *>(src0->data) + r * src0->nb[1], 0,
+                                   act.data(), 0, 1);
+        }
+    }
+    H.matmuls++;
+    H.held += g_act_held ? 1 : 0;
+    return true;
 }
 '''
 
@@ -495,6 +563,11 @@ static void run(ggml_context * ctx, const char * outdir, const char * name, std:
     for (ggml_tensor * t : outs) {
         ggml_set_output(t);
         ggml_build_forward_expand(gf, t);
+    }
+    // A result that stays in the PL never reaches its buffer; garbage there shows up in the output of any reader.
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->view_src == nullptr) memset(t->data, 0x7F, ggml_nbytes(t));
     }
     if (ggml_graph_compute_with_ctx(ctx, gf, 4) != GGML_STATUS_SUCCESS) harness_fail("compute");
     for (size_t k = 0; k < outs.size(); ++k) {
@@ -653,6 +726,158 @@ static void run_all(const char * outdir) {
     }
 }
 
+// ----- TASK X: results that stay in the PL -----
+static ggml_tensor * weight(ggml_context * ctx, int64_t k, int64_t n, const char * name = "blk.0.weight") {
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
+    ggml_set_name(t, name);
+    block_q8_0 * b = static_cast<block_q8_0 *>(t->data);
+    for (int64_t i = 0; i < k / QK8_0 * n; ++i) {
+        b[i].d = ggml_fp32_to_fp16(1e-4f * (float) (1 + i % 5));
+        for (int j = 0; j < QK8_0; j += 4) {
+            const uint32_t v = (uint32_t) g_rng() & 0x7F7F7F7FU;  // 0..127, then half of them negative
+            memcpy(b[i].qs + j, &v, 4);
+            b[i].qs[j + 1] = (int8_t) -b[i].qs[j + 1];
+            b[i].qs[j + 2] = (int8_t) -b[i].qs[j + 2];
+        }
+    }
+    return t;
+}
+
+static ggml_tensor * input(ggml_context * ctx, int64_t n, int64_t rows = 1) {
+    ggml_tensor * x = f32(ctx, n, rows);
+    fill(x, -3.0f, 3.0f, true);
+    return x;
+}
+
+static ggml_tensor * norm(ggml_context * ctx, ggml_tensor * x) {  // RMS_NORM + MUL, one SPU call
+    ggml_tensor * w = f32(ctx, x->ne[0]);
+    fill(w, 0.5f, 1.5f, false);
+    return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+}
+
+// After each graph: Q8 commands, matmuls that used the hold, all FPGA matmuls. bad_ops: Q8 commands when the PL
+// reports every hold as bad.
+static void expect_hold(const char * graph, long long q8_ops, long long held, long long matmuls, long long bad_ops) {
+    static long long ops0 = 0, held0 = 0, matmuls0 = 0;
+    const long long ops    = g_spu_hold_ops + g_spu_hold_bad;
+    const bool      usable = g_spu_hold_enabled && H.report == SPU_CTRL_HOLD_VALID;
+    if (ops - ops0 != (usable ? q8_ops : g_spu_hold_enabled ? bad_ops : 0) || H.held - held0 != (usable ? held : 0) ||
+        H.matmuls - matmuls0 != matmuls || g_spu_hold_uses != 0) {
+        fprintf(stderr, "graph %s: q8_ops=%lld held=%lld matmuls=%lld uses_left=%d\n", graph, ops - ops0,
+                H.held - held0, H.matmuls - matmuls0, g_spu_hold_uses);
+        harness_fail("held results");
+    }
+    ops0     = ops;
+    held0    = H.held;
+    matmuls0 = H.matmuls;
+}
+
+static void run_hold(const char * outdir) {
+    {   // decode feed-forward: norm -> gate and up, GEGLU -> down; the post norm feeds an ADD
+        ggml_context * ctx  = new_ctx();
+        ggml_tensor *  x    = input(ctx, 1152);
+        ggml_tensor *  in   = norm(ctx, x);
+        ggml_tensor *  gate = ggml_mul_mat(ctx, weight(ctx, 1152, 6912), in);
+        ggml_tensor *  up   = ggml_mul_mat(ctx, weight(ctx, 1152, 6912), in);
+        ggml_tensor *  down = ggml_mul_mat(ctx, weight(ctx, 6912, 1152), ggml_geglu_split(ctx, gate, up));
+        run(ctx, outdir, "ffn", { ggml_add(ctx, norm(ctx, down), x) });
+        expect_hold("ffn", 2, 3, 3, 2);
+        ggml_free(ctx);
+    }
+    {   // decode Q, K, V; the plain norm of Q runs while the hold still has two users
+        ggml_context * ctx = new_ctx();
+        ggml_tensor *  in  = norm(ctx, input(ctx, 1152));
+        ggml_tensor *  q   = ggml_mul_mat(ctx, weight(ctx, 1152, 1024), in);
+        ggml_tensor *  k   = ggml_mul_mat(ctx, weight(ctx, 1152, 256), in);
+        ggml_tensor *  v   = ggml_mul_mat(ctx, weight(ctx, 1152, 256), in);
+        run(ctx, outdir, "attn", { norm(ctx, ggml_reshape_2d(ctx, q, 256, 4)), k, v });
+        expect_hold("attn", 1, 3, 3, 1);
+        ggml_free(ctx);
+    }
+    {   // prompt: two rows
+        ggml_context * ctx  = new_ctx();
+        ggml_tensor *  in   = norm(ctx, input(ctx, 1152, 2));
+        ggml_tensor *  gate = ggml_mul_mat(ctx, weight(ctx, 1152, 256), in);
+        ggml_tensor *  up   = ggml_mul_mat(ctx, weight(ctx, 1152, 256), in);
+        run(ctx, outdir, "rows2", { ggml_mul_mat(ctx, weight(ctx, 256, 64), ggml_geglu_split(ctx, gate, up)) });
+        expect_hold("rows2", 0, 0, 3, 0);
+        ggml_free(ctx);
+    }
+    {   // a matmul and an ADD read the result
+        ggml_context * ctx = new_ctx();
+        ggml_tensor *  in  = norm(ctx, input(ctx, 1152));
+        run(ctx, outdir, "add_user", { ggml_add(ctx, ggml_mul_mat(ctx, weight(ctx, 1152, 1152), in), in) });
+        expect_hold("add_user", 0, 0, 1, 0);
+        ggml_free(ctx);
+    }
+    {   // the result is a graph output
+        ggml_context * ctx = new_ctx();
+        ggml_tensor *  in  = norm(ctx, input(ctx, 1152));
+        run(ctx, outdir, "output", { in, ggml_mul_mat(ctx, weight(ctx, 1152, 64), in) });
+        expect_hold("output", 0, 0, 1, 0);
+        ggml_free(ctx);
+    }
+    {   // the matmul reads a view of the result
+        ggml_context * ctx = new_ctx();
+        ggml_tensor *  in  = norm(ctx, input(ctx, 1152));
+        run(ctx, outdir, "view", { ggml_mul_mat(ctx, weight(ctx, 1152, 64), ggml_reshape_1d(ctx, in, 1152)) });
+        expect_hold("view", 0, 0, 1, 0);
+        ggml_free(ctx);
+    }
+    {   // matmuls that stay on the CPU: one-column vocabulary projection, weight named as the KV cache
+        ggml_context * ctx = new_ctx();
+        run(ctx, outdir, "vocab", { ggml_mul_mat(ctx, weight(ctx, 64, 65536), norm(ctx, input(ctx, 64))) });
+        expect_hold("vocab", 0, 0, 0, 0);
+        run(ctx, outdir, "kv", { ggml_mul_mat(ctx, weight(ctx, 256, 32, "cache_k_l0"), norm(ctx, input(ctx, 256))) });
+        expect_hold("kv", 0, 0, 0, 0);
+        ggml_free(ctx);
+    }
+    {   // the PL holds at most 8192 elements
+        ggml_context * ctx = new_ctx();
+        run(ctx, outdir, "max", { ggml_mul_mat(ctx, weight(ctx, 8192, 64), norm(ctx, input(ctx, 8192))) });
+        expect_hold("max", 1, 1, 1, 1);
+        run(ctx, outdir, "above_max", { ggml_mul_mat(ctx, weight(ctx, 8224, 64), norm(ctx, input(ctx, 8224))) });
+        expect_hold("above_max", 0, 0, 1, 0);
+        ggml_free(ctx);
+    }
+    {   // RMS_NORM without a MUL
+        ggml_context * ctx = new_ctx();
+        run(ctx, outdir, "no_mul", { ggml_mul_mat(ctx, weight(ctx, 1152, 64), ggml_rms_norm(ctx, input(ctx, 1152), 1e-6f)) });
+        expect_hold("no_mul", 1, 1, 1, 1);
+        ggml_free(ctx);
+    }
+    {   // a second result is ready while the first still has a user: the hold stays with the first
+        ggml_context * ctx = new_ctx();
+        ggml_tensor *  a   = norm(ctx, input(ctx, 1152));
+        ggml_tensor *  b   = norm(ctx, ggml_mul_mat(ctx, weight(ctx, 1152, 1152), a));
+        ggml_tensor *  y1  = ggml_mul_mat(ctx, weight(ctx, 1152, 64), b);
+        ggml_tensor *  y2  = ggml_mul_mat(ctx, weight(ctx, 1152, 64), a);
+        run(ctx, outdir, "two", { y1, y2 });
+        expect_hold("two", 1, 2, 3, 2);
+        ggml_free(ctx);
+    }
+    {   // a graph aborted right after the held result; the next run has other input data
+        ggml_context * ctx = new_ctx();
+        ggml_tensor *  x   = input(ctx, 1152);
+        ggml_tensor *  y   = ggml_mul_mat(ctx, weight(ctx, 1152, 64), norm(ctx, x));
+        ggml_cgraph *  gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_cplan           plan = ggml_graph_plan(gf, 4, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data      = work.data();
+        plan.abort_callback = [](void *) { return true; };
+        if (ggml_graph_compute(gf, &plan) != GGML_STATUS_ABORTED) harness_fail("graph was not aborted");
+        fill(x, -3.0f, 3.0f, true);
+        run(ctx, outdir, "abort", { y });
+        expect_hold("abort", 2, 1, 1, 2);
+        ggml_free(ctx);
+    }
+    if (spu_on()) {
+        if (R.starts != R.clears) harness_fail("every start needs one clear_done");
+        fpga_spu_ops_log(1);
+    }
+}
+
 static void run_fatal(const char * which) {
     ggml_context * ctx = new_ctx();
     std::string w = which;
@@ -690,6 +915,17 @@ static void run_fatal(const char * which) {
         ggml_tensor * g = f32(ctx, 1152);
         fill(x, -1, 1, false); fill(g, -1, 1, false);
         run(ctx, "/tmp", "fatal", { ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), g) });
+    } else if (w == "hold_none" || w == "hold_both") {
+        H.report = w == "hold_none" ? 0U : 3U << 16;
+        run(ctx, "/tmp", "fatal", { ggml_mul_mat(ctx, weight(ctx, 1152, 64), norm(ctx, input(ctx, 1152))) });
+    } else if (w == "hold_vocab" || w == "hold_attn") {
+        // No graph gets here, because the hold is only taken for matmuls of the FPGA route. Called directly.
+        const bool    attn = w == "hold_attn";
+        ggml_tensor * x    = input(ctx, 32);
+        ggml_tensor * y    = ggml_mul_mat(ctx, weight(ctx, 32, attn ? 32 : 65536), x);
+        g_spu_hold_tensor  = x;
+        g_spu_hold_uses    = 1;
+        fpga_try_matmul_extended(y->src[0], x, y, 0, 0, 0, attn ? 1 : 0);
     }
     harness_fail("fatal case did not abort");
 }
@@ -699,8 +935,11 @@ int main(int argc, char ** argv) {
     R.gate_closed_per_call = 2;
     R.gate_closed_left     = 2;
     ggml_cpu_init();
-    if (strcmp(argv[2], "all") == 0) {
-        run_all(argv[1]);
+    const std::string which = argv[2];
+    if (which.rfind("hold", 0) == 0 && which != "hold_old") g_spu_caps |= 0x8000U;  // hold_old: today's bitstream
+    if (which == "hold_bad") H.report = 1U << 17;
+    if (which == "all" || which == "hold" || which == "hold_old" || which == "hold_bad") {
+        which == "all" ? run_all(argv[1]) : run_hold(argv[1]);
         printf("HARNESS DONE\n");
         return 0;
     }
@@ -712,12 +951,25 @@ int main(int argc, char ** argv) {
 CONSTS = "".join(constant(n) for n in ["REG_SPU_CTRL", "REG_SPU_STREAM_STATUS", "SPU_STREAM_STATUS_QUIESCENT",
                                        "CTRL_START", "CTRL_CLEAR_DONE", "VPU_MAP_BYTES", "DDR_BASE_PHYS",
                                        "SPU_SCRATCH_BASE", "SPU_SCRATCH_END", "DDR_REQUIRED_BYTES", "ZDMA_CTRL2_EN",
-                                       "ZDMA_CHAIN_MAX", "ZDMA_CHAIN_DST_OFF"])
+                                       "ZDMA_CHAIN_MAX", "ZDMA_CHAIN_DST_OFF", "VPU_QK8_0"])
 CONSTS += re.search(r"#define LMM_BASE_PHYS [^\n]+\n", SOURCE).group(0)
 CONSTS += re.search(r"struct zdma_linear_dscr_t \{[^}]*\};\n", SOURCE).group(0)
 HELPERS = definition("static void fpga_p2_residency_store(") + "\n\n" + \
           definition("static size_t fpga_p2_residency_mismatch(") + "\n"
-HARNESS = PRELUDE + CONSTS + MOCK + HELPERS + BLOCK + STUBS + MAIN
+CONSTS += "".join(re.findall(r"#define LOG[IE]\(.*\n", SOURCE))
+CONSTS += re.search(r"static const int64_t\s+g_vocab_projection_min_n\s*=\s*65536;\n", SOURCE).group(0)
+CONSTS += "using block_q8_0_t = block_q8_0;\n"
+CONSTS += re.search(r"typedef struct \{\n    long long prep_us;[^}]*\} fpga_stage_totals_t;\n", SOURCE).group(0)
+CONSTS += re.search(r"typedef struct \{[^}]*\} fpga_tensor_access_range_t;\n", SOURCE).group(0)
+# The rule of the hold and the matmul entry point that has to agree with it.
+ROUTE = "\n\n".join(definition(s) for s in ["static bool should_bypass_vocab_projection_to_cpu(",
+                                            "static bool fpga_node_runs_on_fpga("]) + "\n\n"
+MATMUL = "\n\n".join(definition(s) for s in [
+    "static const char * tensor_name_or_unknown(", "static int infer_layer_id_from_name(",
+    "static bool checked_size_add(", "static bool checked_size_mul(", "static bool fpga_tensor_access_range(",
+    "static bool fpga_tensor_ranges_overlap(", "static bool fpga_validate_tensors(",
+    'extern "C" int fpga_try_matmul_extended(']) + "\n"
+HARNESS = PRELUDE + CONSTS + MOCK + HELPERS + ROUTE + BLOCK + STUBS + MATMUL + MAIN
 
 
 def read_bins(d):
@@ -754,7 +1006,8 @@ def compare(ref, got):
 
 def run(exe, outdir, case, env_extra):
     env = dict(os.environ)
-    for k in ["FPGA_SPU_OPS", "FPGA_SPU_VERIFY", "FPGA_SPU_ROPE_FORM", "FPGA_SPU_READ", "OMP_NUM_THREADS"]:
+    for k in ["FPGA_SPU_OPS", "FPGA_SPU_VERIFY", "FPGA_SPU_ROPE_FORM", "FPGA_SPU_READ", "FPGA_SPU_HOLD",
+              "FPGA_OP_DUMP", "OMP_NUM_THREADS"]:
         env.pop(k, None)
     env.update(env_extra)
     os.makedirs(outdir, exist_ok=True)
@@ -787,6 +1040,47 @@ def check_read_stats(tag, read, stdout):
                 fails.append(f"{tag} {m}: zdma_reads=0")
         if modes["ROPE_NEOX"][2] == 0:
             fails.append(f"{tag}: ROPE K reads (1 KiB < 2048 B) should stay on MMIO")
+    return fails
+
+
+def check_hold(exe, tmp):
+    """TASK X: the same graphs with and without results held in the PL give the same bits."""
+    ref_run = run(exe, Path(tmp) / "hold_ref", "hold", {"FPGA_SPU_OPS": "0"})
+    if ref_run.returncode != 0 or "HARNESS DONE" not in ref_run.stdout:
+        return [f"hold reference failed: {ref_run.stderr[-2000:]}"]
+    ref   = read_bins(Path(tmp) / "hold_ref")
+    fails = []
+    # held, bad, dropped: None = hold off. GEGLU_Q8 runs once, in the feed-forward graph.
+    cases = [("mmio", "hold", {}, (8, 0, 1)),
+             ("zdma", "hold", {"FPGA_SPU_READ": "zdma", "FPGA_SPU_HOLD": "1"}, (8, 0, 1)),
+             ("bad", "hold_bad", {}, (0, 9, 0)),
+             ("FPGA_SPU_HOLD=0", "hold", {"FPGA_SPU_HOLD": "0"}, None),
+             ("old bitstream", "hold_old", {}, None),
+             ("verify", "hold", {"FPGA_SPU_VERIFY": "1"}, None),
+             ("dump", "hold", {"FPGA_OP_DUMP": "1000"}, None)]
+    for i, (tag, case, env, want) in enumerate(cases):
+        out = Path(tmp) / f"hold_{i}"
+        r = run(exe, out, case, {"FPGA_SPU_OPS": "1", **env})
+        if r.returncode != 0 or "HARNESS DONE" not in r.stdout:
+            fails.append(f"hold {tag}: run failed rc={r.returncode}: {r.stderr[-2000:]}")
+            continue
+        got    = read_bins(out)
+        differ = [n for n in ref if got.get(n) != ref[n]] + [n for n in got if n not in ref]
+        q8     = {m: (int(c), int(z) + int(o)) for m, c, z, o in
+                  re.findall(r"\[SPU_OPS\] mode=(\w+_Q8) calls=(\d+) .* zdma_reads=(\d+) mmio_reads=(\d+)", r.stdout)}
+        totals = re.findall(r"\[SPU_HOLD\] held=(\d+) bad=(\d+) dropped=(\d+)", r.stdout)
+        on     = re.findall(r"\[SPU_OPS_INIT\] .* q8_hold=(\d)", r.stdout)
+        if want is None:
+            ok = on == ["0"] and not q8 and not totals
+        else:
+            held, bad, _ = want
+            # A held result is not read back; a bad one is.
+            ok = on == ["1"] and totals == [tuple(map(str, want))] and \
+                q8 == {"GEGLU_Q8": (1, 1 if bad else 0), "RMSNORM_Q8": (held + bad - 1, bad - 1 if bad else 0)}
+        print(f"hold {tag}: outputs={len(got)} differing={differ or 'none'} q8_hold={on} calls_reads={q8} "
+              f"held_bad_dropped={totals} ({'ok' if ok and not differ else 'FAIL'})")
+        if differ or not ok:
+            fails.append(f"hold {tag}: outputs differ in {differ}, q8_hold={on} calls_reads={q8} totals={totals}")
     return fails
 
 
@@ -904,6 +1198,16 @@ def main():
                 print(f"FORM {form}: zdma vs mmio outputs differing: {diff or 'none'}")
                 if diff:
                     failures.append(f"FORM {form}: zdma output differs from mmio in {diff}")
+
+        failures += check_hold(exe, tmp)
+        cpu_msg = "is only in the PL but its matmul runs on the CPU"
+        for tag, case, env, msg in [
+                ("FPGA_SPU_HOLD=2", "plain", {"FPGA_SPU_HOLD": "2"}, "FPGA_SPU_HOLD must be 0 or 1"),
+                ("no hold bit", "hold_none", {}, "hold bits 16/17 not exclusive after DONE"),
+                ("both hold bits", "hold_both", {}, "hold bits 16/17 not exclusive after DONE"),
+                ("held src1 of the vocabulary matmul", "hold_vocab", {}, cpu_msg),
+                ("held src1 of an attention matmul", "hold_attn", {}, cpu_msg)]:
+            failures += expect_fatal(exe, tmp, tag, case, {"FPGA_SPU_OPS": "1", **env}, msg)
 
         # TASK P1b fatal cases: bad FPGA_SPU_READ, busy ZDMA channel, failed ZDMA copy. No MMIO fallback.
         failures += expect_fatal(exe, tmp, "FPGA_SPU_READ=foo", "plain", {"FPGA_SPU_OPS": "1", "FPGA_SPU_READ": "foo"},

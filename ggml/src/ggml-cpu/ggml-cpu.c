@@ -3195,6 +3195,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     int64_t                    fpga_op_node_t0   = 0;
     int                        fpga_spu_tail_cls = 0;      // TASK P1: last node's SPU class, verified after the final barrier
     int                        fpga_spu_tail_n   = 0;
+    if (state->ith == 0) {
+        fpga_spu_graph_begin();
+    }
     if (g_fpga_op_obs_on && fpga_op_graph_is_decode(cgraph)) {
         fpga_op_decode  = true;
         fpga_op_dump    = atomic_load_explicit(&g_fpga_op_decode_seen, memory_order_relaxed) == g_fpga_op_dump_graph;

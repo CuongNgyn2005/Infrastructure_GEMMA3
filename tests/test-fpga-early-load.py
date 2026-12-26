@@ -2,7 +2,8 @@
 """TASK R early load: runs the production tile loop, early-load block, submit, drain and result reads against
 emulated ZDMA channels 0/1/2 and an IP that computes every row from the WEIGHT, ACT, PARAM and scratch bytes it
 holds. With FPGA_EARLY_LOAD=0 the register and DMA trace is compared access by access with 7e1d2db. Chains of
-matmuls with resident tiles check the preload of the next matmul's first tile (FPGA_NEXT_LOAD)."""
+matmuls with resident tiles check the preload of the next matmul's first tile (FPGA_NEXT_LOAD). Held matmuls take
+their activation from the Q8 copy the SPU left in the PL (VPU MODE bit 5)."""
 
 import os
 from pathlib import Path
@@ -57,6 +58,10 @@ assert ("if (state->ith == 0 && node->op == GGML_OP_MUL_MAT) {\n"
         "            fpga_hint_next_matmul(cgraph, node_n);") in NODE_LOOP, "thread 0 hints before each MUL_MAT"
 assert 'fpga_early_log("EARLY_LOAD"' in definition("static bool fpga_token_timing_emit(int next_graph_seq,", SOURCE)
 assert "g_early_graph = {};" in definition("static void fpga_token_timing_reset(void)", SOURCE)
+matmul = definition("static bool fpga_hw_q8_0_matmul_dma_to_ip(const struct ggml_tensor * src0,", SOURCE)
+assert "if (g_act_held) {" in matmul and matmul.index("if (g_act_held) {") < \
+    matmul.index("} else if (!ensure_quantized_activation_matrix("), "a held activation is not quantized on the CPU"
+assert "gb < group_blocks && !g_act_held;" in definition("static bool fpga_prepare_q8_tile_job(fpga_tile_job_t &", SOURCE)
 early_block = between(EARLY_BEGIN, EARLY_END, SOURCE)
 assert "g_dma->" not in early_block and "g_dma1" not in early_block, "the early block must not touch channel 0/1"
 
@@ -162,6 +167,9 @@ static constexpr size_t MAT_ROWS = 256, MAT_BEATS = 128;
 static std::vector<uint8_t> g_mat[2] = { std::vector<uint8_t>(MAT_ROWS * MAT_BEATS * 16U),
                                          std::vector<uint8_t>(MAT_ROWS * MAT_BEATS * 16U) };
 static uint8_t g_act[2][0x4000];
+static std::vector<block_q8_0_t> g_held;          // the result the SPU keeps as Q8; MODE bit 5 reads it
+static int g_act_loads = 0, g_scratch_words = 0;  // DMA moves into ACT, register writes into SCRATCH
+static bool fpga_p3_pack_scratch_words(const block_q8_0_t *, int, uint32_t *, size_t);
 static std::vector<std::string> g_trace;
 static bool g_tracing = false;
 
@@ -187,13 +195,14 @@ static int       g_ch_starts[3];
 struct ip_t {
     bool running = false, done = false;
     long long deadline = 0, launch_ns = 0;
-    uint32_t rows = 0, cb = 0, job = 0, done_job = 0;
+    uint32_t rows = 0, cb = 0, job = 0, done_job = 0, k_block0 = 0;
     int bank = 0, done_bank = 0;
+    bool held = false;
 };
 static ip_t      g_ip;
 static long long g_ip_ns = 0;        // compute time of the IP
 static long long g_believed_us = 0;  // ip_compute_us the host believes
-struct start_t { uint32_t job; int bank; };
+struct start_t { uint32_t job; int bank; uint32_t mode; };
 static std::vector<start_t> g_starts_log;
 
 // H1/H6/cadence bookkeeping.
@@ -249,6 +258,7 @@ static void deliver(const xfer_t & x, const uint8_t * data) {
     const int bank = (int) (vreg(REG_BANK) & 1U);
     if (x.dst >= LMM_BASE_PHYS + ACT_BASE && x.dst + x.bytes <= LMM_BASE_PHYS + ACT_BASE + sizeof(g_act[0])) {
         memcpy(g_act[bank] + (x.dst - LMM_BASE_PHYS - ACT_BASE), data, x.bytes);
+        ++g_act_loads;
         return;
     }
     const int kind = weight_kind(x.dst, x.bytes);
@@ -276,8 +286,22 @@ static void ip_finish() {
     const size_t bytes = (size_t) g_ip.cb * 16U;
     const uint8_t * scale = g_vpu + SPU_PARAM_BASE + (uint32_t) g_ip.bank * P3_BANK_BYTES;
     const uint8_t * scratch = g_vpu + SPU_SCRATCH_BASE + (uint32_t) g_ip.bank * P3_BANK_BYTES;
+    const uint8_t * act = g_act[g_ip.bank];
+    std::vector<uint8_t> held;
+    uint32_t held_scratch[4];
+    if (g_ip.held) {  // values and scales of the held copy, from K_BLOCK0 on
+        const uint32_t blocks = g_ip.cb / VPU_BLOCK_BEATS;
+        assert(g_ip.k_block0 + blocks <= g_held.size());
+        for (uint32_t b = 0; b < blocks; ++b) {
+            const block_q8_0_t & q = g_held[g_ip.k_block0 + b];
+            held.insert(held.end(), (const uint8_t *) q.qs, (const uint8_t *) q.qs + 32);
+        }
+        fpga_p3_pack_scratch_words(&g_held[g_ip.k_block0], (int) blocks, held_scratch, 4);
+        act = held.data();
+        scratch = reinterpret_cast<const uint8_t *>(held_scratch);
+    }
     for (uint32_t r = 0; r < g_ip.rows; ++r) {
-        const int64_t q16 = q16_of(&g_mat[g_ip.bank][(size_t) r * MAT_BEATS * 16U], g_act[g_ip.bank], bytes, scale, scratch);
+        const int64_t q16 = q16_of(&g_mat[g_ip.bank][(size_t) r * MAT_BEATS * 16U], act, bytes, scale, scratch);
         const uint64_t low = (uint64_t) r | ((uint64_t) q16 << 16), high = ((uint64_t) q16 >> 48) & 0xFFFFU;
         memcpy(g_vpu + SPU_OUT_BASE + r * 16U, &low, 8);
         memcpy(g_vpu + SPU_OUT_BASE + r * 16U + 8U, &high, 8);
@@ -300,10 +324,14 @@ static void ip_start() {
     assert(vreg(REG_COLS) == g_ip.cb * 16U && g_ip.rows > 0U && g_ip.rows <= MAT_ROWS);
     g_ip.bank = (int) (vreg(REG_BANK) & 1U);
     g_ip.job = vreg(REG_JOB_ID);
+    const uint32_t mode = vreg(REG_MODE);
+    assert(mode == 0x11U || mode == 0x31U);
+    g_ip.held = mode == 0x31U;
+    g_ip.k_block0 = vreg(REG_K_BLOCK0);
     g_ip.running = true;
     g_ip.launch_ns = g_ns;
     g_ip.deadline = g_ns + g_ip_ns;
-    g_starts_log.push_back({ g_ip.job, g_ip.bank });
+    g_starts_log.push_back({ g_ip.job, g_ip.bank, mode });
 }
 static void ch_finish(int ch) {
     chan_t & c = g_ch[ch];
@@ -477,6 +505,7 @@ static inline void vpu_wr32(uint32_t off, uint32_t val) {
         return;
     }
     if (off == REG_BANK) g_bank_event = 1;
+    if (off >= SPU_SCRATCH_BASE && off < SPU_SCRATCH_BASE + 2U * P3_BANK_BYTES) ++g_scratch_words;
     vreg(off) = val;
 }
 
@@ -665,6 +694,10 @@ static void reset(const char * env, const char * next_env = nullptr) {
     g_p2_resident_tiles.fill({});
     g_res_count = 0; g_res_next_off = RES_DDR_OFF; g_res_bad = nullptr;
     g_p2_weight_residency_epoch = 1;
+    g_held.clear(); g_act_loads = g_scratch_words = 0;
+#ifdef HAS_EARLY
+    g_act_held = false; g_act_held_jobs = 0;
+#endif
     g_load_done_ns = -1; g_max_start_delay_ns = g_late_at_load = 0; g_post_read = true; g_timed_starts = 0;
     g_log_moves = false; g_moves.clear(); g_next_fault.clear(); g_corrupt_col_beats = false;
     g_ns = 1000000;
@@ -682,6 +715,7 @@ static void init() {
 // One decode matmul (m = 1): Q8_0 weights, one activation column and the graph node that writes the result.
 struct mm_t {
     int n = 0, nb = 0;
+    bool held = false;  // the PL has the activation as Q8
     std::vector<block_q8_0> weights;
     std::vector<block_q8_0_t> acts;
     std::vector<float> out, want;
@@ -722,8 +756,16 @@ static bool run_mm(mm_t & m) {
     std::vector<float> accum;
     fpga_stage_totals_t totals = {};
 #ifdef HAS_EARLY
-    const bool ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&m.src0, &m.node, m.acts, &totals, "w", 0, m.nb * 32, m.n, 1,
-                                                            m.nb, accum);
+    std::vector<block_q8_0_t> junk;  // what the host has for a held activation: blocks nobody may use
+    if (m.held) {
+        junk.assign((size_t) m.nb, block_q8_0_t());
+        for (auto & b : junk) memset(b.qs, 0x5A, sizeof(b.qs));
+        g_held = m.acts;
+    }
+    g_act_held = m.held;
+    const bool ok = fpga_hw_q8_0_matmul_dma_to_ip_pipelined(&m.src0, &m.node, m.held ? junk : m.acts, &totals, "w", 0,
+                                                            m.nb * 32, m.n, 1, m.nb, accum);
+    g_act_held = false;
     assert(accum.empty());  // decode results go straight into dst
     return ok;
 #else  // 7e1d2db still takes the unused activation scales
@@ -977,6 +1019,8 @@ struct shape_t { int n, nb; };
 struct chain_t {
     std::deque<mm_t> mm;                     // addresses are stable: the fake residency and the hint keep them
     std::vector<std::vector<xfer_t>> moves;  // DMA moves made while each matmul ran
+    std::vector<int> act_loads, scratch_words;
+    std::vector<std::vector<start_t>> starts;
     mm_t & add(int n, int nb, bool resident = true) {
         const int i = (int) mm.size();
         mm.emplace_back();
@@ -995,9 +1039,14 @@ struct chain_t {
         fpga_hint_next_matmul(&graph, (int) i);
         g_moves.clear();
         g_log_moves = true;
+        g_act_loads = g_scratch_words = 0;
+        const size_t first_start = g_starts_log.size();
         const bool ok = run_mm(mm[i]);
         g_log_moves = false;
         moves.push_back(g_moves);
+        act_loads.push_back(g_act_loads);
+        scratch_words.push_back(g_scratch_words);
+        starts.emplace_back(g_starts_log.begin() + (std::ptrdiff_t) first_start, g_starts_log.end());
         return ok;
     }
     void run_all() {
@@ -1252,6 +1301,48 @@ static void case_w_then_x() {
         assert(g_early_total.next_loaded == 1 && g_early_total.next_used == 1 && g_early_total.next_mismatch == 0);
     }
 }
+
+// T12: matmuls whose activation the PL holds: MODE 0x31 on every tile and no ACT or SCRATCH traffic, for any column
+// group; the other matmuls of the chain still load their own.
+static void case_held() {
+    static const int shapes[][4] = { { 8, 4, 8, 54 }, { 40, 4, 8, 54 }, { 24, 10, 8, 4 }, { 37, 7, 8, 3 }, { 512, 216, 256, 54 } };
+    for (const char * env : { "1", "0" }) for (const auto & s : shapes) for (long long ip_ns : { 0LL, 60000LL }) {
+        reset(env); init();
+        g_vpu_max_rows = s[2];
+        g_packed_q8_max_blocks = s[3];
+        g_ip_ns = ip_ns;
+        mm_t m;
+        make_mm(m, s[0], s[1], 71U, 1, "held");
+        m.held = true;
+        assert(run_mm(m));
+        want_mm(m);
+        assert(!has("[ERROR]") && same_bits(m.out, m.want));
+        expect_idle();
+        assert(g_act_loads == 0 && g_scratch_words == 0 && g_early_total.act_early == 0);
+        assert(g_act_held_jobs == (long long) g_starts_log.size() && g_p2_act_bank_reused_jobs == 0U);
+        for (const start_t & start : g_starts_log) assert(start.mode == 0x31U);
+    }
+    for (const char * next_env : { "1", "0" }) for (const std::string order : { "hn", "nh", "hh", "hhnhn" }) for (int nb : { 4, 8 }) {
+        reset(nullptr, next_env); init();
+        g_vpu_max_rows = 8;
+        g_packed_q8_max_blocks = 4;  // nb 4: one column group, ACT kept in both banks; nb 8: two groups
+        chain_t c;
+        for (char kind : order) c.add(24, nb).held = kind == 'h';
+        c.run_all();
+        const int tiles = 3 * nb / 4, handovers = (int) order.size() - 1;
+        int held_tiles = 0;
+        for (size_t i = 0; i < order.size(); ++i) {
+            const bool held = order[i] == 'h';
+            const int loads = held ? 0 : nb == 4 ? 2 : tiles;
+            assert(c.act_loads[i] == loads && c.scratch_words[i] == 4 * loads);
+            assert((int) c.starts[i].size() == tiles);
+            for (const start_t & start : c.starts[i]) assert(start.mode == (held ? 0x31U : 0x11U));
+            held_tiles += held ? tiles : 0;
+        }
+        assert(g_act_held_jobs == held_tiles);
+        assert(g_early_total.next_used == (next_env[0] == '1' ? handovers : 0) && g_early_total.next_mismatch == 0);
+    }
+}
 #endif
 
 // Same scenarios for this source with FPGA_EARLY_LOAD=0 and for 7e1d2db: print every register and DMA access.
@@ -1312,6 +1403,8 @@ int main(int argc, char ** argv) {
     puts("T10 ok: fpga_hint_next_matmul on a ggml_cgraph");
     case_w_then_x();
     puts("T11 ok: the tile before the last is read before the last");
+    case_held();
+    puts("T12 ok: activation held as Q8 in the PL, alone and in chains with normal matmuls");
     reset(nullptr); init();
     for (int tiles : { 2, 5, 27 }) expect_good((reset(nullptr), init(), matmul(tiles * 8, 4, 8, 54, 3U)), tiles);
     printf("T2 ok: START at most %lld ns after the load channels, over %d timed starts\n", g_max_start_delay_ns, g_timed_starts);
@@ -1420,7 +1513,8 @@ def harness(source, early):
         assert block.count(launch) == 1, launch
         block = block.replace(launch, "    probe_start();\n" + launch)
         functions += block
-        functions += take("static bool should_bypass_vocab_projection_to_cpu(", 'extern "C" void fpga_hint_next_matmul(')
+        functions += take("static bool should_bypass_vocab_projection_to_cpu(", "static bool fpga_node_runs_on_fpga(",
+                          'extern "C" void fpga_hint_next_matmul(')
     functions += take("static void store_dst_value(", "static inline void p2_cycle_mark(",
                       "static bool fpga_hw_q8_0_matmul_dma_to_ip_pipelined(")
     return "\n".join([PRELUDE, constants, STATE, types, STUBS, counters, functions, CHECKS])
@@ -1455,4 +1549,4 @@ with tempfile.TemporaryDirectory(prefix="fpga-early-load-") as tmp:
     asan = build("asan", "new.cpp", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"], ["-DHAS_EARLY"])
     subprocess.run([str(asan)], check=True, stdout=subprocess.DEVNULL)
     print("ran asan")
-    print("PASS test-fpga-early-load (cases 1-8, T1-T11)")
+    print("PASS test-fpga-early-load (cases 1-8, T1-T12)")
