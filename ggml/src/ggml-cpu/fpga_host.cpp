@@ -5324,7 +5324,7 @@ static bool fpga_p2_residency_pack_ram(const struct ggml_tensor * src0, int64_t 
     return ok && words == pair_count * words_per_pair && scales == (size_t) rows * (size_t) group_blocks;
 }
 
-// Printed to the terminal and the log before the first write into each new 16 MiB block,
+// Written to the log before the first write into each new 16 MiB block,
 // so a board freeze still shows the last address range that was about to be touched.
 static void fpga_p2_residency_mark_blocks(uint32_t allocation_end) {
     constexpr uint32_t block = 16U * 1024U * 1024U;
@@ -5332,9 +5332,6 @@ static void fpga_p2_residency_mark_blocks(uint32_t allocation_end) {
         const uint64_t begin = DDR_BASE_PHYS + (uint64_t) g_p2_residency_marked_end;
         g_p2_residency_marked_end += block;
         const uint64_t end = DDR_BASE_PHYS + (uint64_t) g_p2_residency_marked_end;
-        fprintf(stderr, "[P2_RESIDENCY] block phys=[0x%llx,0x%llx)\n", (unsigned long long) begin,
-                (unsigned long long) end);
-        fflush(stderr);
         fpga_p2_residency_log("BLOCK", "phys=[0x%llx,0x%llx) budget_mb=%lld", (unsigned long long) begin,
                               (unsigned long long) end, g_p2_weight_residency_budget_mb);
     }
